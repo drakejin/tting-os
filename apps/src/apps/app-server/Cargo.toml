@@ -33,6 +33,8 @@ tting-os-plugins.workspace = true
 tting-os-platform.workspace = true
 tting-os-tting.workspace = true
 tting-os-market.workspace = true
+tting-os-transfer.workspace = true
+tting-os-db.workspace = true
 tracing.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -44,4 +46,3 @@ chrono.workspace = true
 
 [dev-dependencies]
 tting-os-testkit.workspace = true
-tting-os-db.workspace = true

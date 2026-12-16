@@ -33,7 +33,8 @@ async fn main() -> anyhow::Result<()> {
     let mut rpc = Rpc::new();
     rpc.merge(tting_os_store::memory_rpc(ctx.clone()))
         .merge(tting_os_collect::rpc(ctx.clone()))
-        .merge(tting_os_enrich::rpc(ctx.clone()));
+        .merge(tting_os_enrich::rpc(ctx.clone()))
+        .merge(tting_os_transfer::memory_rpc(ctx.clone()));
 
     let c = ctx.clone();
     tting_os_runtime::every("memory.config_reload", CONFIG_RELOAD_EVERY, move || {

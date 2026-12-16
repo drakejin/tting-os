@@ -25,6 +25,23 @@ pnpm i18n:check         # every UI string must exist in all 7 languages
 
 Use `TTING_HOME=/some/empty/folder` to run against a throwaway data folder instead of `~/.tting`.
 
+## Moving data
+
+Backups, restores, moves to another computer and imports from other tools go through the app server's data MCP,
+`http://127.0.0.1:7990/mcp/data` (chat and Run sessions do not get it). Both servers keep running during a transfer.
+
+- `get_data_schema` — every transferable table of `app.sqlite` and `memory.sqlite`, read from the open files: primary key,
+  import order, row count, change column, JSON Schema of the columns and foreign keys. Derived indexes, caches,
+  marketplace runs and OAuth registrations are listed as excluded, with the reason.
+- `export_rows` — one page of a table in primary key order (`after` cursor, `limit` up to 500, `since` for changed rows).
+- `import_rows` — up to 500 rows of one table in one transaction (`insert` or `upsert`, `dry_run`). Rows keep the SQLite
+  storage shape, so exported rows import as the same rows. The app's own side records are written (search index
+  changes, screen updates, `runtime/judgments.jsonl`) and nothing is started (no Run, output, watch check or trigger).
+
+`claude mcp add --transport http tting-os-data http://127.0.0.1:7990/mcp/data` adds it to an agent; the tool
+descriptions are in `apps/skills/app-sessions/data-mcp-tools/SKILL.md`. Attachment contents (`data/files`), Note pages,
+the vault, settings and secrets are not rows: copy or reconnect them separately.
+
 ## Releases
 
 Releases (`app-v0.1.<N>`) are currently built locally on an Apple Silicon Mac with `bash apps/scripts/release.sh`

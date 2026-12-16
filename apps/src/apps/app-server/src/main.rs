@@ -1,5 +1,6 @@
-//! tting-os 앱 서버: 데스크톱 `/agent/*` · MCP `/mcp` · `/mcp/work` · `/mcp/connect` · 계정 연결 · 플러그인.
+//! tting-os 앱 서버: 데스크톱 `/agent/*` · MCP `/mcp` · `/mcp/work` · `/mcp/connect` · `/mcp/data` · 계정 연결 · 플러그인.
 
+mod data;
 mod find;
 mod live;
 mod today;
@@ -7,6 +8,7 @@ mod today;
 use std::sync::Arc;
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use tting_os_mcp::{ToolRegistry, mcp_router};
 use tting_os_runtime::{Ctx, Needs};
 use tting_os_server_kit::{Rpc, events_route, health_route, internal_route, local_only, rpc_route};
@@ -22,6 +24,9 @@ const APP_TOOL_SKILLS: [&str; 7] = [
 ];
 const WORK_TOOL_SKILLS: [&str; 1] = ["app-sessions/work-mcp-tools"];
 const CONNECT_TOOL_SKILLS: [&str; 1] = ["app-sessions/connect-mcp-tools"];
+const DATA_TOOL_SKILLS: [&str; 1] = ["app-sessions/data-mcp-tools"];
+/// `import_rows` 묶음 하나(500행)를 싣는 크기. `/agent/call` 과 같다.
+const DATA_BODY_MAX: usize = 30 * 1024 * 1024;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -46,11 +51,17 @@ async fn main() -> anyhow::Result<()> {
     let (app_tools, work_tools) = build_tools(&ctx, &rpc)?;
     let mut connect_tools = ToolRegistry::new("tting-os-connect", &CONNECT_TOOL_SKILLS);
     tting_os_connect::tools(ctx.clone(), rpc.clone(), &mut connect_tools)?;
+    let mut data_tools = ToolRegistry::new("tting-os-data", &DATA_TOOL_SKILLS);
+    data::tools(ctx.clone(), &mut data_tools)?;
     spawn_loops(&ctx);
 
     let guarded = Router::new()
         .nest("/mcp/work", mcp_router(Arc::new(work_tools)))
         .nest("/mcp/connect", mcp_router(Arc::new(connect_tools)))
+        .nest(
+            "/mcp/data",
+            mcp_router(Arc::new(data_tools)).layer(DefaultBodyLimit::max(DATA_BODY_MAX)),
+        )
         .nest("/mcp", mcp_router(Arc::new(app_tools)))
         .merge(rpc_route(rpc))
         .merge(events_route(ctx.events.clone()))

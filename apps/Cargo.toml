@@ -53,6 +53,7 @@ tting-os-feed = { path = "src/modules/feed" }
 tting-os-plugins = { path = "src/modules/plugins" }
 tting-os-tting = { path = "src/modules/tting" }
 tting-os-market = { path = "src/modules/market" }
+tting-os-transfer = { path = "src/modules/transfer" }
 
 # 외부
 anyhow = "1"

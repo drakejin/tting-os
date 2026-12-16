@@ -18,6 +18,7 @@ tting-os-store.workspace = true
 tting-os-index.workspace = true
 tting-os-collect.workspace = true
 tting-os-enrich.workspace = true
+tting-os-transfer.workspace = true
 tracing.workspace = true
 tokio.workspace = true
 axum.workspace = true

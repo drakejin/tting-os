@@ -6547,6 +6547,7 @@ dependencies = [
  "tting-os-server-kit",
  "tting-os-settings",
  "tting-os-testkit",
+ "tting-os-transfer",
  "tting-os-tting",
  "tting-os-vault",
  "tting-os-watch",
@@ -6987,6 +6988,7 @@ dependencies = [
  "tting-os-runtime",
  "tting-os-server-kit",
  "tting-os-store",
+ "tting-os-transfer",
 ]
 
 [[package]]
@@ -7285,6 +7287,24 @@ dependencies = [
  "tting-os-config",
  "tting-os-db",
  "tting-os-runtime",
+]
+
+[[package]]
+name = "tting-os-transfer"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "regex",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tting-os-base",
+ "tting-os-db",
+ "tting-os-runtime",
+ "tting-os-scrub",
+ "tting-os-server-kit",
+ "tting-os-store",
+ "tting-os-testkit",
 ]
 
 [[package]]

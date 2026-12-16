@@ -53,6 +53,12 @@ impl DbFile {
     pub fn schema_version(self) -> u32 {
         migrate::list(self).len() as u32
     }
+
+    /// `user_version` 번째 마이그레이션 이름 (`0011_files`). 0 이거나 이 빌드가 모르는 번호면 `None`.
+    pub fn migration_name(self, version: u32) -> Option<&'static str> {
+        let m = migrate::list(self).get(version.checked_sub(1)? as usize)?;
+        Some(m.name.strip_suffix(".sql").unwrap_or(m.name))
+    }
 }
 
 /// 사용자에게 알릴 저장소 상태. `Corrupt` · `MigrationFailed` · `TooNew` 이면 그 파일은 읽기 전용으로 열려 있다.
