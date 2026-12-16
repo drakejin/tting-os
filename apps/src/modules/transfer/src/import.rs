@@ -1,24 +1,27 @@
 //! 넣기: 묶음 하나 = 트랜잭션 하나. 한 행이라도 틀리면 모두 되돌리고, `dry_run` 이면 검사만 하고 되돌린다.
 //!
-//! 키로 겹침을 본다 — `insert` 는 있는 행을 건너뛰고 `upsert` 는 준 열로 덮는다. 그래서 같은 묶음을 다시 보내도 결과가 같다.
+//! 같은 행은 자연 열쇠로 찾는다(주 키, 줄 번호 표는 규칙의 열쇠, `NULL` 끼리는 같다). `insert` 는 있는 행을 건너뛰고
+//! `upsert` 는 준 열로 덮어서, 같은 묶음을 다시 보내도 결과가 같다. 줄 번호 열은 받지 않고 새로 매긴다.
 //! 평소 쓰기가 같은 트랜잭션에 남기는 부속 기록(검색 색인 `outbox`)을 같이 쓰고, 넣은 행으로 다른 일을 일으키지 않는다.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tting_os_base::{AppError, AppResult};
 use tting_os_db::rusqlite::types::Value as Sql;
 use tting_os_db::rusqlite::{self, Connection, OptionalExtension, Transaction, params_from_iter};
 use tting_os_db::{Ms, Op, db_err, outbox};
 
 use crate::policy::Extra;
-use crate::schema::{Key, Table, quote};
-use crate::value::{scrubbed, to_json, to_sql};
+use crate::schema::{Table, quote};
+use crate::value::{allowed, key_sql, scrubbed, to_json, to_sql};
 
 /// 한 번에 넣는 행 수.
 pub const IMPORT_MAX: usize = 500;
 /// 이보다 많은 오류는 세지 않고 멈춘다.
 const ERRORS_MAX: usize = 200;
 const SAVEPOINT: &str = "tting_os_transfer";
+/// `Extra::SeqBelowFeed` 표의 첫 새 줄 번호. 여기서부터 넣은 차례로 올라가 0 에 닿지 않는다(JS 정수 안).
+const BELOW_FEED_FROM: i64 = -(1 << 52);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -27,20 +30,50 @@ pub enum Mode {
     Upsert,
 }
 
+/// 오류 종류 (`errors[].code`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Code {
+    UnknownTable,
+    UnknownColumn,
+    MissingField,
+    InvalidValue,
+    CheckFailed,
+    UniqueConflict,
+    MissingParent,
+    TooLarge,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RowError {
-    pub index: usize,
+    /// `rows` 안의 차례 (0 부터). 부름 전체가 틀렸으면(`unknown_table` · `too_large`) `null`.
+    pub index: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub column: Option<String>,
+    pub code: Code,
     pub message: String,
+    /// `unique_conflict` 면 그 값을 이미 쓰는 행의 키.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<Value>,
+}
+
+/// 넣은 행이 다른 일을 일으키지 않게 바꿔 넣은 값 (출력 `queued` → `held`, 살아 있던 Run → `stopped`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Adjusted {
+    pub table: String,
+    pub key: Value,
+    pub column: String,
+    pub from: Value,
+    pub to: Value,
 }
 
 #[derive(Debug, Default, Serialize)]
 pub struct Imported {
     pub inserted: usize,
     pub updated: usize,
-    /// 쓰지 않은 행의 키: `insert` 에서 이미 있던 행, 덧붙이기만 하는 표에서 이미 있던 행, 같은 값의 행이 있는 키 없는 행.
+    /// 쓰지 않은 행의 키: `insert` 에서 이미 있던 행, 덧붙이기만 하는 표에서 이미 있던 행.
     pub skipped: Vec<Value>,
+    pub adjusted: Vec<Adjusted>,
     pub errors: Vec<RowError>,
     /// 묶음의 마지막 행의 키. 오류로 되돌렸으면 `null`.
     pub last_key: Option<Value>,
@@ -52,18 +85,63 @@ pub struct Imported {
     pub written: Vec<Map<String, Value>>,
 }
 
+impl Imported {
+    /// 부름 전체가 틀렸다. 아무것도 쓰지 않는다.
+    pub fn refused(code: Code, message: String) -> Self {
+        Imported {
+            errors: vec![RowError {
+                index: None,
+                column: None,
+                code,
+                message,
+                key: None,
+            }],
+            ..Default::default()
+        }
+    }
+}
+
+/// 행 하나가 틀린 까닭.
+struct Bad {
+    column: Option<String>,
+    code: Code,
+    message: String,
+    key: Option<Value>,
+}
+
+impl Bad {
+    fn new(column: Option<&str>, code: Code, message: impl Into<String>) -> Self {
+        Self {
+            column: column.map(str::to_string),
+            code,
+            message: message.into(),
+            key: None,
+        }
+    }
+}
+
 /// 행 하나를 쓰지 못한 까닭. `Fatal` 은 묶음 전체를 멈춘다 (디스크 · 입출력).
 enum Fail {
-    Row(Option<String>, String),
+    Row(Box<Bad>),
     Fatal(AppError),
 }
 
 impl From<rusqlite::Error> for Fail {
     fn from(e: rusqlite::Error) -> Self {
-        match e.sqlite_error_code() {
-            Some(rusqlite::ErrorCode::ConstraintViolation) => Fail::Row(None, e.to_string()),
-            _ => Fail::Fatal(db_err(e)),
+        if e.sqlite_error_code() != Some(rusqlite::ErrorCode::ConstraintViolation) {
+            return Fail::Fatal(db_err(e));
         }
+        let message = e.to_string();
+        let code = if message.starts_with("UNIQUE") {
+            Code::UniqueConflict
+        } else if message.starts_with("CHECK") {
+            Code::CheckFailed
+        } else if message.starts_with("FOREIGN KEY") {
+            Code::MissingParent
+        } else {
+            Code::InvalidValue
+        };
+        Fail::Row(Box::new(Bad::new(None, code, message)))
     }
 }
 
@@ -76,6 +154,12 @@ impl From<AppError> for Fail {
 /// 열 순번과 저장할 값.
 type Cells = Vec<(usize, Sql)>;
 
+/// 검사를 지난 행: 저장할 값과 바꿔 넣은 값 (열, 준 값, 넣을 값).
+struct Prepared {
+    cells: Cells,
+    adjusts: Vec<(String, Value, Value)>,
+}
+
 pub fn import_rows(
     tx: &Transaction<'_>,
     t: &Table,
@@ -84,10 +168,10 @@ pub fn import_rows(
     dry_run: bool,
 ) -> AppResult<Imported> {
     if rows.len() > IMPORT_MAX {
-        return Err(AppError::invalid(format!(
-            "at most {IMPORT_MAX} rows per call (got {})",
-            rows.len()
-        )));
+        return Ok(Imported::refused(
+            Code::TooLarge,
+            format!("at most {IMPORT_MAX} rows per call (got {})", rows.len()),
+        ));
     }
     // 한 묶음 안에서는 부모 · 자식 차례를 따지지 않게 외래 키 검사를 커밋까지 미룬다 (트랜잭션이 끝나면 저절로 꺼진다).
     tx.execute_batch(&format!(
@@ -119,25 +203,32 @@ pub fn import_rows(
 fn apply(tx: &Transaction<'_>, t: &Table, rows: &[Value], mode: Mode) -> AppResult<Imported> {
     let mut out = Imported::default();
     let mut placed: Vec<(usize, i64)> = Vec::new();
+    let push = |out: &mut Imported, index: usize, b: Bad| {
+        out.errors.push(RowError {
+            index: Some(index),
+            column: b.column,
+            code: b.code,
+            message: b.message,
+            key: b.key,
+        })
+    };
     for (index, row) in rows.iter().enumerate() {
         if out.errors.len() >= ERRORS_MAX {
             break;
         }
-        let cells = match prepare(t, row) {
-            Ok(c) => c,
-            Err(errs) => {
-                out.errors
-                    .extend(errs.into_iter().map(|(column, message)| RowError {
-                        index,
-                        column,
-                        message,
-                    }));
+        let p = match prepare(t, row) {
+            Ok(p) => p,
+            Err(bad) => {
+                for b in bad {
+                    push(&mut out, index, b);
+                }
                 continue;
             }
         };
-        match write(tx, t, &cells, mode) {
+        match write(tx, t, &p.cells, mode) {
             Ok(w) => {
-                out.last_key = Some(key_of(tx, t, w.rowid)?);
+                let key = key_of(tx, t, w.rowid)?;
+                out.last_key = Some(key.clone());
                 match w.outcome {
                     Outcome::Inserted => {
                         out.inserted += 1;
@@ -150,81 +241,96 @@ fn apply(tx: &Transaction<'_>, t: &Table, rows: &[Value], mode: Mode) -> AppResu
                         out.updated += 1;
                         out.changed += usize::from(changed);
                     }
-                    Outcome::Skipped => out.skipped.push(out.last_key.clone().unwrap_or_default()),
+                    Outcome::Skipped => out.skipped.push(key.clone()),
                 }
                 if w.outcome != Outcome::Skipped {
                     placed.push((index, w.rowid));
+                    out.adjusted
+                        .extend(p.adjusts.into_iter().map(|(column, from, to)| Adjusted {
+                            table: t.name.clone(),
+                            key: key.clone(),
+                            column,
+                            from,
+                            to,
+                        }));
                 }
             }
-            Err(Fail::Row(column, message)) => {
-                let message = explain(tx, t, &cells, message);
-                out.errors.push(RowError {
-                    index,
-                    column: column.or_else(|| failed_column(t, &message)),
-                    message,
-                })
+            Err(Fail::Row(b)) => {
+                let b = explain(tx, t, &p.cells, *b);
+                push(&mut out, index, b);
             }
             Err(Fail::Fatal(e)) => return Err(e),
         }
     }
     if out.errors.is_empty() {
         for (index, rowid) in placed {
-            for (column, message) in missing_parents(tx, t, rowid)? {
-                out.errors.push(RowError {
-                    index,
-                    column: Some(column),
-                    message,
-                });
+            for b in missing_parents(tx, t, rowid)? {
+                push(&mut out, index, b);
             }
         }
     }
     Ok(out)
 }
 
-/// 행을 검사해 저장할 값으로 바꾼다. 틀린 열마다 (열, 까닭).
-fn prepare(t: &Table, row: &Value) -> Result<Cells, Vec<(Option<String>, String)>> {
+/// 행을 검사해 저장할 값으로 바꾼다. 줄 번호 열은 받지 않는다(버린다).
+fn prepare(t: &Table, row: &Value) -> Result<Prepared, Vec<Bad>> {
     let Some(obj) = row.as_object() else {
-        return Err(vec![(None, "a row must be an object of columns".into())]);
+        return Err(vec![Bad::new(
+            None,
+            Code::InvalidValue,
+            "a row must be an object of columns",
+        )]);
     };
-    let mut errs = Vec::new();
+    let mut bad = Vec::new();
     let mut cells = Vec::new();
-    for (name, v) in obj {
+    let mut adjusts = Vec::new();
+    for (name, given) in obj {
         let Some(ci) = t.columns.iter().position(|c| &c.name == name) else {
             let why = if t.generated.contains(name) {
                 "generated column: leave it out"
             } else {
                 "unknown column"
             };
-            errs.push((Some(name.clone()), why.to_string()));
+            bad.push(Bad::new(Some(name.as_str()), Code::UnknownColumn, why));
             continue;
         };
-        if v.is_null() && t.row_number.as_deref() == Some(name.as_str()) {
+        if t.is_row_number(name) {
             continue;
         }
-        if let Some(r) = &t.rule.refuse
-            && r.column == name
-            && v.as_str().is_some_and(|s| r.values.contains(&s))
+        let mut v = scrubbed(t.rule, name, given);
+        if let Some(a) = &t.rule.adjust
+            && a.column == name
+            && v.as_str().is_some_and(|s| a.from.contains(&s))
         {
-            errs.push((
-                Some(name.clone()),
-                format!("{v}: {}; import it as \"{}\" instead", r.why, r.instead),
-            ));
+            adjusts.push((name.clone(), v.clone(), json!(a.to)));
+            v = json!(a.to);
+        }
+        let col = &t.columns[ci];
+        if let Err(m) = allowed(col, &v) {
+            bad.push(Bad::new(Some(name.as_str()), Code::CheckFailed, m));
             continue;
         }
-        match to_sql(&t.columns[ci], &scrubbed(t.rule, name, v)) {
+        match to_sql(col, &v) {
             Ok(s) => cells.push((ci, s)),
-            Err(m) => errs.push((Some(name.clone()), m)),
+            Err(m) => bad.push(Bad::new(Some(name.as_str()), Code::InvalidValue, m)),
         }
     }
-    for c in &t.columns {
-        if t.required(c) && !obj.contains_key(&c.name) {
-            errs.push((Some(c.name.clone()), "required".into()));
-        }
+    for c in t
+        .columns
+        .iter()
+        .filter(|c| t.required(c) && !obj.contains_key(&c.name))
+    {
+        let why = if c.default.is_some() {
+            "required: part of natural_key, so the same row is found again"
+        } else {
+            "required"
+        };
+        bad.push(Bad::new(Some(c.name.as_str()), Code::MissingField, why));
     }
-    if errs.is_empty() {
-        Ok(cells)
+    if bad.is_empty() {
+        Ok(Prepared { cells, adjusts })
     } else {
-        Err(errs)
+        Err(bad)
     }
 }
 
@@ -241,20 +347,16 @@ struct Written {
 }
 
 fn write(tx: &Transaction<'_>, t: &Table, cells: &Cells, mode: Mode) -> Result<Written, Fail> {
-    let key: Option<Vec<String>> = match &t.key {
-        Key::Columns(k) => Some(k.clone()),
-        Key::RowNumber(c) => cells
+    // 찾는 열이 없는 표(주 키도 자연 열쇠도 없음)는 준 값이 모두 같은 행을 같은 행으로 본다.
+    let key: Vec<String> = if t.natural_key.is_empty() {
+        cells
             .iter()
-            .any(|(ci, _)| t.columns[*ci].name == *c)
-            .then(|| vec![c.clone()]),
-        Key::Rowid => None,
+            .map(|(ci, _)| t.columns[*ci].name.clone())
+            .collect()
+    } else {
+        t.natural_key.clone()
     };
-    let found = match &key {
-        Some(k) => find_by(tx, t, cells, k)?,
-        // 키 없는 행: 준 값이 모두 같은 행이 있으면 그 행이다.
-        None => find_by(tx, t, cells, &given_names(t, cells))?,
-    };
-    let Some(rowid) = found else {
+    let Some(rowid) = find_by(tx, t, cells, &key)? else {
         if t.rule.has(Extra::RelContract) {
             check_link(tx, t, cells)?;
         }
@@ -265,15 +367,14 @@ fn write(tx: &Transaction<'_>, t: &Table, cells: &Cells, mode: Mode) -> Result<W
             outcome: Outcome::Inserted,
         });
     };
-    let keep =
-        mode == Mode::Insert && !(t.rule.has(Extra::ImportedYields) && placeholder(tx, rowid)?);
-    if key.is_none() || keep || t.rule.append_only {
+    let yields = t.rule.has(Extra::ImportedYields) && placeholder(tx, rowid)?;
+    if t.natural_key.is_empty() || t.rule.append_only || (mode == Mode::Insert && !yields) {
         return Ok(Written {
             rowid,
             outcome: Outcome::Skipped,
         });
     }
-    let changed = update(tx, t, rowid, cells, key.as_deref().unwrap_or_default())?;
+    let changed = update(tx, t, rowid, cells, &key)?;
     if changed {
         after_write(tx, t, rowid, false)?;
     }
@@ -290,13 +391,6 @@ fn placeholder(tx: &Connection, rowid: i64) -> Result<bool, Fail> {
         .query_row([rowid], |r| r.get(0))?)
 }
 
-fn given_names(t: &Table, cells: &Cells) -> Vec<String> {
-    cells
-        .iter()
-        .map(|(ci, _)| t.columns[*ci].name.clone())
-        .collect()
-}
-
 fn cell<'a>(t: &Table, cells: &'a Cells, name: &str) -> Option<&'a Sql> {
     cells
         .iter()
@@ -304,7 +398,7 @@ fn cell<'a>(t: &Table, cells: &'a Cells, name: &str) -> Option<&'a Sql> {
         .map(|(_, v)| v)
 }
 
-/// `cols` 값이 모두 같은(`IS`) 행의 rowid.
+/// `cols` 값이 모두 같은(`IS`, `NULL` 끼리도 같다) 행의 rowid. 주지 않은 열은 `NULL` 로 본다.
 fn find_by(
     tx: &Connection,
     t: &Table,
@@ -329,39 +423,26 @@ fn find_by(
         .optional()?)
 }
 
+/// 새 행. 줄 번호는 SQLite 가 매기고, `Extra::SeqBelowFeed` 표는 음수 칸에서 넣은 차례로 매긴다.
 fn insert(tx: &Transaction<'_>, t: &Table, cells: &Cells) -> Result<i64, Fail> {
     let mut cells = cells.clone();
-    let key_number = matches!(&t.key, Key::RowNumber(_));
-    if let Some(rn) = t.row_number.as_deref().filter(|_| !key_number) {
-        // 행 번호는 빈 번호면 지키고, 다른 행이 쓰고 있으면 새로 받는다.
-        if let Some(pos) = cells.iter().position(|(ci, _)| t.columns[*ci].name == rn) {
-            let taken: bool = tx
-                .prepare_cached(&format!(
-                    "SELECT EXISTS (SELECT 1 FROM {} WHERE rowid = ?1)",
-                    quote(&t.name)
-                ))?
-                .query_row([&cells[pos].1], |r| r.get(0))?;
-            if taken {
-                cells.remove(pos);
-            }
-        }
-        let has = cells.iter().any(|(ci, _)| t.columns[*ci].name == rn);
-        if !has && t.rule.has(Extra::SeqBelowFeed) {
-            let low: i64 = tx.query_row(
-                &format!(
-                    "SELECT min(coalesce(min(rowid), 1), 1) - 1 FROM {}",
-                    quote(&t.name)
-                ),
-                [],
-                |r| r.get(0),
-            )?;
-            let ci = t
-                .columns
-                .iter()
-                .position(|c| c.name == rn)
-                .ok_or_else(|| AppError::internal("row number column"))?;
-            cells.push((ci, Sql::Integer(low)));
-        }
+    if let Some(rn) = t.row_number.as_deref()
+        && t.rule.has(Extra::SeqBelowFeed)
+    {
+        let low: i64 = tx.query_row(
+            &format!(
+                "SELECT coalesce(max(rowid) + 1, ?1) FROM {} WHERE rowid < 0",
+                quote(&t.name)
+            ),
+            [BELOW_FEED_FROM],
+            |r| r.get(0),
+        )?;
+        let ci = t
+            .columns
+            .iter()
+            .position(|c| c.name == rn)
+            .ok_or_else(|| AppError::internal("row number column"))?;
+        cells.push((ci, Sql::Integer(low)));
     }
     let names: Vec<String> = cells
         .iter()
@@ -382,7 +463,7 @@ fn insert(tx: &Transaction<'_>, t: &Table, cells: &Cells) -> Result<i64, Fail> {
     Ok(tx.last_insert_rowid())
 }
 
-/// 준 열로 덮는다. 키 열과 행 번호 열은 고치지 않는다. 이미 같은 값이면 쓰지 않고 `false`.
+/// 준 열로 덮는다. 자연 열쇠 열은 고치지 않는다. 이미 같은 값이면 쓰지 않고 `false`.
 fn update(
     tx: &Transaction<'_>,
     t: &Table,
@@ -392,10 +473,7 @@ fn update(
 ) -> Result<bool, Fail> {
     let set: Vec<&(usize, Sql)> = cells
         .iter()
-        .filter(|(ci, _)| {
-            let n = &t.columns[*ci].name;
-            !key.contains(n) && t.row_number.as_deref() != Some(n.as_str())
-        })
+        .filter(|(ci, _)| !key.contains(&t.columns[*ci].name))
         .collect();
     if set.is_empty() {
         return Ok(false);
@@ -447,7 +525,7 @@ fn check_link(tx: &Connection, t: &Table, cells: &Cells) -> Result<(), Fail> {
         return Ok(());
     };
     let spec = tting_os_store::check_rel(&rel, &sk, &dk)
-        .map_err(|e| Fail::Row(Some("rel".into()), e.text().to_string()))?;
+        .map_err(|e| Fail::Row(Box::new(Bad::new(Some("rel"), Code::CheckFailed, e.text()))))?;
     if spec.one {
         let other: Option<String> = tx
             .prepare_cached(
@@ -456,10 +534,13 @@ fn check_link(tx: &Connection, t: &Table, cells: &Cells) -> Result<(), Fail> {
             .query_row([&src, &rel, &dst], |r| r.get(0))
             .optional()?;
         if let Some(o) = other {
-            return Err(Fail::Row(
-                Some("dst".into()),
+            let mut b = Bad::new(
+                Some("dst"),
+                Code::UniqueConflict,
                 format!("{src} already has a `{rel}` link to {o}; a src has only one"),
-            ));
+            );
+            b.key = Some(json!({"src": src, "dst": o, "rel": rel}));
+            return Err(Fail::Row(Box::new(b)));
         }
     }
     Ok(())
@@ -523,25 +604,26 @@ fn read_row(c: &Connection, t: &Table, rowid: i64) -> AppResult<Map<String, Valu
     .map_err(db_err)
 }
 
-/// 행의 키 `{열: 값}` (주 키가 없는 표는 `{"rowid": n}`).
+/// 행의 키 `{열: 값}`: 자연 열쇠. 찾는 열이 없는 표는 줄 번호(`rowid`).
 fn key_of(c: &Connection, t: &Table, rowid: i64) -> AppResult<Value> {
-    if t.key == Key::Rowid {
-        return Ok(serde_json::json!({ "rowid": rowid }));
+    if t.natural_key.is_empty() {
+        let name = t.row_number.as_deref().unwrap_or("rowid");
+        return Ok(Value::Object(Map::from_iter([(
+            name.to_string(),
+            json!(rowid),
+        )])));
     }
     let row = read_row(c, t, rowid)?;
     Ok(Value::Object(
-        t.key_columns()
-            .into_iter()
-            .map(|k| {
-                let v = row.get(&k).cloned().unwrap_or(Value::Null);
-                (k, v)
-            })
+        t.natural_key
+            .iter()
+            .map(|k| (k.clone(), row.get(k).cloned().unwrap_or(Value::Null)))
             .collect(),
     ))
 }
 
-/// 가리키는 행이 없는 외래 키 (열, 까닭). 묶음을 다 쓴 뒤에 보므로 같은 묶음의 부모는 앞뒤 상관없다.
-fn missing_parents(c: &Connection, t: &Table, rowid: i64) -> AppResult<Vec<(String, String)>> {
+/// 가리키는 행이 없는 외래 키. 묶음을 다 쓴 뒤에 보므로 같은 묶음의 부모는 앞뒤 상관없다.
+fn missing_parents(c: &Connection, t: &Table, rowid: i64) -> AppResult<Vec<Bad>> {
     let row = read_row(c, t, rowid)?;
     let mut out = Vec::new();
     for fk in &t.fks {
@@ -559,10 +641,7 @@ fn missing_parents(c: &Connection, t: &Table, rowid: i64) -> AppResult<Vec<(Stri
             .map(|(_, to)| format!("{} = ?", quote(to)))
             .collect::<Vec<_>>()
             .join(" AND ");
-        let args: Vec<Sql> = vals
-            .iter()
-            .filter_map(|v| crate::value::key_sql(v))
-            .collect();
+        let args: Vec<Sql> = vals.iter().filter_map(|v| key_sql(v)).collect();
         let found: bool = c
             .prepare_cached(&format!(
                 "SELECT EXISTS (SELECT 1 FROM {} WHERE {conds})",
@@ -577,8 +656,9 @@ fn missing_parents(c: &Connection, t: &Table, rowid: i64) -> AppResult<Vec<(Stri
                 .map(|v| v.to_string())
                 .collect::<Vec<_>>()
                 .join(", ");
-            out.push((
-                from.clone(),
+            out.push(Bad::new(
+                Some(from.as_str()),
+                Code::MissingParent,
                 format!(
                     "no {}.{to} {shown} (import that table first or in the same call)",
                     fk.to_table
@@ -589,33 +669,35 @@ fn missing_parents(c: &Connection, t: &Table, rowid: i64) -> AppResult<Vec<(Stri
     Ok(out)
 }
 
-/// 제약 오류에 붙일 말: UNIQUE 면 그 값을 이미 쓰는 행의 키.
-fn explain(tx: &Connection, t: &Table, cells: &Cells, message: String) -> String {
-    let Some(list) = message.strip_prefix("UNIQUE constraint failed: ") else {
-        return message;
-    };
-    let cols: Vec<String> = list
-        .split(", ")
-        .filter_map(|c| c.strip_prefix(&format!("{}.", t.name)))
-        .map(str::to_string)
-        .collect();
-    if cols.is_empty() || cols.iter().any(|c| cell(t, cells, c).is_none()) {
-        return message;
+/// 제약 오류에 열 이름과, UNIQUE 면 그 값을 이미 쓰는 행의 키를 붙인다.
+fn explain(tx: &Connection, t: &Table, cells: &Cells, mut b: Bad) -> Bad {
+    let prefix = format!("{}.", t.name);
+    let failed: Vec<String> = b
+        .message
+        .split("failed: ")
+        .nth(1)
+        .map(|rest| {
+            rest.split(", ")
+                .filter_map(|c| c.strip_prefix(&prefix))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if b.column.is_none() {
+        b.column = failed.first().cloned();
     }
-    match find_by(tx, t, cells, &cols) {
-        Ok(Some(rowid)) => match key_of(tx, t, rowid) {
-            Ok(k) => format!("{message}: already used by {k}"),
-            Err(_) => message,
-        },
-        _ => message,
+    if b.code != Code::UniqueConflict
+        || b.key.is_some()
+        || failed.is_empty()
+        || failed.iter().any(|c| cell(t, cells, c).is_none())
+    {
+        return b;
     }
-}
-
-/// `NOT NULL constraint failed: items.kind` · `UNIQUE constraint failed: items.source, ...` 의 첫 열.
-fn failed_column(t: &Table, message: &str) -> Option<String> {
-    let rest = message.split("failed: ").nth(1)?;
-    let first = rest.split([',', ':']).next()?.trim();
-    first
-        .strip_prefix(&format!("{}.", t.name))
-        .map(str::to_string)
+    if let Ok(Some(rowid)) = find_by(tx, t, cells, &failed)
+        && let Ok(k) = key_of(tx, t, rowid)
+    {
+        b.message = format!("{}: already used by {k}", b.message);
+        b.key = Some(k);
+    }
+    b
 }

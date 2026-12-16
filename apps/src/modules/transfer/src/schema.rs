@@ -1,4 +1,4 @@
-//! 표 모양을 열린 SQLite 에서 읽는다: `PRAGMA table_xinfo` · `index_list` · `foreign_key_list` 와 표 SQL 의 `CHECK (열 IN (…))`.
+//! 표 모양을 열린 SQLite 에서 읽는다: `PRAGMA table_xinfo` · `foreign_key_list` 와 표 SQL 의 `CHECK (열 IN (…))`.
 //! 넣기 검사 · 내보내기 · `get_data_schema` 가 모두 이것 하나를 쓴다. 손으로 쓴 사본은 두지 않는다.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -54,17 +54,6 @@ pub struct Column {
     pub values: Option<Vec<Value>>,
 }
 
-/// 행을 가리는 키.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Key {
-    /// 주 키. 주 키가 행 번호 열뿐이고 빈칸 없는 UNIQUE 열이 있으면 그 열들 (`items.id`).
-    Columns(Vec<String>),
-    /// 주 키가 행 번호 열(`INTEGER PRIMARY KEY`) 하나뿐이다. 비우면 새 번호를 받는다.
-    RowNumber(String),
-    /// 주 키가 없다. 숨은 `rowid` 차례로 내보낸다.
-    Rowid,
-}
-
 #[derive(Debug, Clone)]
 pub struct Fk {
     pub to_table: String,
@@ -79,9 +68,13 @@ pub struct Table {
     pub columns: Vec<Column>,
     /// 생성 열. 저장하지 않는 값이라 주고받지 않는다.
     pub generated: Vec<String>,
-    pub key: Key,
-    /// `rowid` 와 같은 열 (`INTEGER PRIMARY KEY`).
+    /// 선언된 주 키. 내보내기는 이 차례로 넘긴다. 없으면 숨은 `rowid` 차례다.
+    pub primary_key: Vec<String>,
+    /// `rowid` 와 같은 열 (`INTEGER PRIMARY KEY`). 데이터 폴더마다 따로 매기는 줄 번호라 넣을 때 받지 않는다.
     pub row_number: Option<String>,
+    /// 넣을 때 같은 행을 찾는 열: 줄 번호 표는 규칙의 자연 열쇠, 다른 표는 주 키.
+    /// 비면 준 값이 모두 같은 행을 같은 행으로 본다.
+    pub natural_key: Vec<String>,
     pub fks: Vec<Fk>,
     pub rule: &'static Rule,
 }
@@ -91,22 +84,29 @@ impl Table {
         self.columns.iter().find(|c| c.name == name)
     }
 
-    /// 키 열 이름 (`Rowid` 면 `rowid`).
-    pub fn key_columns(&self) -> Vec<String> {
-        match &self.key {
-            Key::Columns(k) => k.clone(),
-            Key::RowNumber(c) => vec![c.clone()],
-            Key::Rowid => vec!["rowid".into()],
+    /// 내보내기 keyset 열 (주 키가 없으면 `rowid`).
+    pub fn keyset(&self) -> Vec<String> {
+        if self.primary_key.is_empty() {
+            vec!["rowid".into()]
+        } else {
+            self.primary_key.clone()
         }
     }
 
-    /// 빠지면 넣을 수 없는 열: 빈칸이 안 되고 기본값이 없다 (행 번호 열은 비우면 새 번호를 받는다).
+    pub fn is_row_number(&self, column: &str) -> bool {
+        self.row_number.as_deref() == Some(column)
+    }
+
+    /// 넣을 때 꼭 주어야 하는 열: 빈칸이 안 되고 기본값이 없는 열, 그리고 기본값이 있어도 같은 행을 찾는 자연 열쇠 열.
+    /// 줄 번호 열은 넣을 때 새로 매긴다.
     pub fn required(&self, c: &Column) -> bool {
-        c.not_null && c.default.is_none() && self.row_number.as_deref() != Some(c.name.as_str())
+        !self.is_row_number(&c.name)
+            && ((c.not_null && c.default.is_none())
+                || (c.default.is_some() && self.natural_key.contains(&c.name)))
     }
 
     fn nullable(&self, c: &Column) -> bool {
-        !c.not_null && self.row_number.as_deref() != Some(c.name.as_str())
+        !c.not_null && !self.is_row_number(&c.name)
     }
 
     /// 열마다의 JSON Schema.
@@ -148,17 +148,14 @@ impl Table {
     }
 
     fn row_number_note(&self, c: &Column) -> Option<String> {
-        if self.row_number.as_deref() != Some(c.name.as_str()) {
+        if !self.is_row_number(&c.name) {
             return None;
         }
-        if self.key == Key::RowNumber(c.name.clone()) {
-            return Some("Row number key, valid only inside one database. Leave it out when moving rows from elsewhere: the row gets a new number, and a row whose given values all match an existing row is skipped.".into());
-        }
         let mut s = String::from(
-            "Row number. Kept when that number is free, otherwise a new one is given.",
+            "Row number of this data folder, exported for paging. Ignored on import: rows are matched by natural_key and new rows get a new number.",
         );
         if self.rule.has(Extra::SeqBelowFeed) {
-            s.push_str(" New numbers are 0 or below, so the auto-trigger feed does not read imported rows as new.");
+            s.push_str(" New numbers are negative, in import order, so the auto-trigger feed does not read imported rows as new.");
         }
         Some(s)
     }
@@ -181,6 +178,8 @@ pub struct TableInfo {
     pub db: &'static str,
     pub table: String,
     pub primary_key: Vec<String>,
+    /// 넣을 때 같은 행을 찾는 열. 줄 번호 표만 주 키와 다르다.
+    pub natural_key: Option<Vec<String>>,
     pub import_order: usize,
     pub rows: i64,
     pub change_column: Option<&'static str>,
@@ -271,13 +270,11 @@ pub fn read_table(c: &Connection, db: DbFile, name: &str) -> AppResult<Option<Ta
         [(_, col, decl)] if decl.eq_ignore_ascii_case("INTEGER") => Some(col.clone()),
         _ => None,
     };
-    let key = match (&row_number, pk.is_empty()) {
-        (Some(rn), _) => match unique_key(c, name, &columns)? {
-            Some(k) => Key::Columns(k),
-            None => Key::RowNumber(rn.clone()),
-        },
-        (None, true) => Key::Rowid,
-        (None, false) => Key::Columns(pk.into_iter().map(|(_, c, _)| c).collect()),
+    let primary_key: Vec<String> = pk.into_iter().map(|(_, c, _)| c).collect();
+    let natural_key = match (&row_number, rule.natural_key) {
+        (Some(_), Some(k)) => k.iter().map(|c| c.to_string()).collect(),
+        (Some(_), None) => Vec::new(),
+        (None, _) => primary_key.clone(),
     };
     let fks = foreign_keys(c, name)?;
     Ok(Some(Table {
@@ -285,53 +282,31 @@ pub fn read_table(c: &Connection, db: DbFile, name: &str) -> AppResult<Option<Ta
         name: name.to_string(),
         columns,
         generated,
-        key,
+        primary_key,
         row_number,
+        natural_key,
         fks,
         rule,
     }))
 }
 
-/// 옮기는 표 하나. 없거나 빼는 표면 오류.
-pub fn table(c: &Connection, db: DbFile, name: &str) -> AppResult<Table> {
-    let t = read_table(c, db, name)?
-        .ok_or_else(|| AppError::not_found(format!("table {}.{name}", db.name())))?;
+/// 옮기는 표 하나. 없거나 빼는 표면 `Err(까닭)`.
+pub fn transferable(c: &Connection, db: DbFile, name: &str) -> AppResult<Result<Table, String>> {
+    let Some(t) = read_table(c, db, name)? else {
+        return Ok(Err(format!("no table {}.{name}", db.name())));
+    };
     if let Some(why) = t.rule.excluded {
-        return Err(AppError::invalid(format!(
+        return Ok(Err(format!(
             "{}.{name} is not transferred ({why})",
             db.name()
         )));
     }
-    Ok(t)
+    Ok(Ok(t))
 }
 
-/// 행 번호 주 키를 대신할 빈칸 없는 UNIQUE 제약(표 정의의 `UNIQUE`). 열이 가장 적은 것.
-fn unique_key(c: &Connection, table: &str, columns: &[Column]) -> AppResult<Option<Vec<String>>> {
-    let indexes: Vec<String> = all(
-        c,
-        "SELECT name FROM pragma_index_list(?1) WHERE origin = 'u' AND partial = 0 ORDER BY name",
-        [table],
-        |r| r.get(0),
-    )?;
-    let mut best: Option<Vec<String>> = None;
-    for ix in indexes {
-        let cols: Vec<Option<String>> = all(
-            c,
-            "SELECT name FROM pragma_index_info(?1) ORDER BY seqno",
-            [&ix],
-            |r| r.get(0),
-        )?;
-        let Some(cols) = cols.into_iter().collect::<Option<Vec<String>>>() else {
-            continue;
-        };
-        let all_set = cols
-            .iter()
-            .all(|n| columns.iter().any(|c| &c.name == n && c.not_null));
-        if all_set && best.as_ref().is_none_or(|b| cols.len() < b.len()) {
-            best = Some(cols);
-        }
-    }
-    Ok(best)
+/// 옮기는 표 하나. 없거나 빼는 표면 오류.
+pub fn table(c: &Connection, db: DbFile, name: &str) -> AppResult<Table> {
+    transferable(c, db, name)?.map_err(AppError::invalid)
 }
 
 fn foreign_keys(c: &Connection, table: &str) -> AppResult<Vec<Fk>> {
@@ -476,10 +451,8 @@ pub fn schema(c: &Connection, db: DbFile, only: Option<&str>) -> AppResult<DbSch
         tables.push(TableInfo {
             db: db.name(),
             table: t.name.clone(),
-            primary_key: match &t.key {
-                Key::Rowid => Vec::new(),
-                _ => t.key_columns(),
-            },
+            primary_key: t.primary_key.clone(),
+            natural_key: (!t.natural_key.is_empty()).then(|| t.natural_key.clone()),
             import_order: order[&t.name],
             rows,
             change_column: t.rule.change,

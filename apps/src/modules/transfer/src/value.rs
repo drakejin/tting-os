@@ -18,7 +18,18 @@ pub(crate) fn to_json(v: ValueRef<'_>) -> Value {
     }
 }
 
-/// 열 하나의 값을 저장 꼴로. 틀리면 까닭.
+/// `CHECK (열 IN (…))` 값 목록 밖이면 까닭.
+pub(crate) fn allowed(c: &Column, v: &Value) -> Result<(), String> {
+    match &c.values {
+        Some(values) if !v.is_null() && !values.contains(v) => {
+            let list: Vec<String> = values.iter().map(Value::to_string).collect();
+            Err(format!("{v} is not one of {}", list.join(", ")))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// 열 하나의 값을 저장 꼴로. 꼴이 틀리면 까닭.
 pub(crate) fn to_sql(c: &Column, v: &Value) -> Result<Sql, String> {
     if v.is_null() {
         return if c.not_null {
@@ -26,12 +37,6 @@ pub(crate) fn to_sql(c: &Column, v: &Value) -> Result<Sql, String> {
         } else {
             Ok(Sql::Null)
         };
-    }
-    if let Some(values) = &c.values
-        && !values.contains(v)
-    {
-        let list: Vec<String> = values.iter().map(Value::to_string).collect();
-        return Err(format!("{v} is not one of {}", list.join(", ")));
     }
     match (c.kind, v) {
         (Kind::Integer, Value::Number(n)) => n
@@ -136,7 +141,12 @@ mod tests {
         assert!(to_sql(&col(Kind::Text, true), &json!({"a": 1})).is_err());
         let mut e = col(Kind::Text, true);
         e.values = Some(vec![json!("held"), json!("sent")]);
-        assert!(to_sql(&e, &json!("lost")).unwrap_err().contains("\"held\""));
-        assert_eq!(to_sql(&e, &json!("sent")), Ok(Sql::Text("sent".into())));
+        assert!(
+            allowed(&e, &json!("lost"))
+                .unwrap_err()
+                .contains("\"held\"")
+        );
+        assert_eq!(allowed(&e, &json!("sent")), Ok(()));
+        assert_eq!(allowed(&e, &Value::Null), Ok(()));
     }
 }

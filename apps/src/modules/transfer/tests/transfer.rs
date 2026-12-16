@@ -1,16 +1,12 @@
-//! 데이터 옮기기 시험. app.sqlite · memory.sqlite 를 임시 폴더에 새로 만들어 돈다.
-
-use std::sync::Arc;
-use std::time::Duration;
+//! 데이터 옮기기 시험. app.sqlite · memory.sqlite 를 임시 폴더에 새로 만들어 돈다 (포트는 열지 않는다).
 
 use serde_json::{Map, Value, json};
 use tting_os_base::AppResult;
 use tting_os_db::{DbFile, Op, Store, db_err};
-use tting_os_server_kit::{AgentClient, rpc_route};
-use tting_os_testkit::{TestCtx, serve};
+use tting_os_testkit::TestCtx;
 use tting_os_transfer::policy;
 use tting_os_transfer::schema::{self, Table};
-use tting_os_transfer::{ExportArgs, ImportArgs, Imported, Mode, SchemaArgs};
+use tting_os_transfer::{Code, ExportArgs, ImportArgs, Imported, Mode, SchemaArgs};
 
 async fn sql(store: &Store, s: &'static str) {
     store
@@ -25,13 +21,23 @@ async fn page(
     after: Option<String>,
     limit: usize,
 ) -> tting_os_transfer::Page {
+    export(store, table, after, Some(limit), None).await
+}
+
+async fn export(
+    store: &Store,
+    table: &str,
+    after: Option<String>,
+    limit: Option<usize>,
+    since: Option<i64>,
+) -> tting_os_transfer::Page {
     tting_os_transfer::export_rows(
         store,
         ExportArgs {
             table: table.into(),
             after,
-            limit: Some(limit),
-            since: None,
+            limit,
+            since,
         },
     )
     .await
@@ -85,6 +91,21 @@ async fn outbox(store: &Store) -> Vec<(String, String, Op)> {
 
 fn objects(rows: &[Map<String, Value>]) -> Vec<Value> {
     rows.iter().cloned().map(Value::Object).collect()
+}
+
+/// 줄 번호 열을 빼고 글 차례로 줄 세운 행 (줄 번호는 데이터 폴더마다 따로 매긴다).
+fn without_row_numbers(rows: Vec<Map<String, Value>>, row_number: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = rows
+        .into_iter()
+        .map(|mut r| {
+            if let Some(n) = row_number {
+                r.remove(n);
+            }
+            Value::Object(r).to_string()
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 const APP_ROWS: &str = r#"
@@ -176,6 +197,18 @@ async fn every_table_has_a_rule() {
                 continue;
             }
             let has = |c: &str| t.column(c).is_some();
+            assert_eq!(
+                t.row_number.is_some(),
+                r.natural_key.is_some(),
+                "{}.{}: only tables keyed by a row number name a natural key",
+                db.name(),
+                t.name
+            );
+            assert!(
+                t.natural_key.iter().all(|c| has(c)),
+                "{} natural key",
+                t.name
+            );
             if let Some(c) = r.change {
                 let col = t.column(c).unwrap_or_else(|| panic!("{}.{c}", t.name));
                 assert_eq!(
@@ -193,11 +226,10 @@ async fn every_table_has_a_rule() {
                     t.name
                 );
             }
-            if let Some(f) = &r.refuse {
-                let col = t.column(f.column).unwrap();
-                let allowed = col.values.as_ref().unwrap();
-                for v in f.values.iter().chain([&f.instead]) {
-                    assert!(allowed.contains(&json!(v)), "{}.{} {v}", t.name, f.column);
+            if let Some(a) = &r.adjust {
+                let allowed = t.column(a.column).unwrap().values.clone().unwrap();
+                for v in a.from.iter().chain([&a.to]) {
+                    assert!(allowed.contains(&json!(v)), "{}.{} {v}", t.name, a.column);
                 }
             }
             for s in r.scrub {
@@ -205,6 +237,19 @@ async fn every_table_has_a_rule() {
                     policy::Scrub::Text(c) | policy::Scrub::Json(c) => c,
                 };
                 assert!(has(c), "{}.{c} scrub", t.name);
+            }
+            // 줄 번호는 데이터 폴더마다 다시 매기므로 다른 표가 가리키면 안 된다.
+            for fk in &t.fks {
+                let parent = tables.iter().find(|p| p.name == fk.to_table).unwrap();
+                for (_, to) in &fk.pairs {
+                    assert!(
+                        !parent.is_row_number(to),
+                        "{}.{} points at the row number {}.{to}",
+                        db.name(),
+                        t.name,
+                        fk.to_table
+                    );
+                }
             }
         }
     }
@@ -223,18 +268,15 @@ async fn schema_comes_from_the_open_file() {
         app.schema.as_deref(),
         DbFile::App.migration_name(DbFile::App.schema_version())
     );
-    assert!(app.schema.as_deref().unwrap().starts_with("00"));
     let find = |s: &tting_os_transfer::DbSchema, n: &str| {
         s.tables.iter().find(|x| x.table == n).cloned().unwrap()
     };
+    let names = |v: &[&str]| Some(v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
 
     let items = find(&app, "items");
-    assert_eq!(
-        items.primary_key,
-        ["id"],
-        "행 번호 주 키 대신 빈칸 없는 UNIQUE"
-    );
-    assert_eq!(items.change_column, Some("updated_at"));
+    assert_eq!(items.primary_key, ["seq"]);
+    assert_eq!(items.natural_key, names(&["id"]));
+    assert_eq!(items.change_column, None);
     let cols = &items.columns;
     let required: Vec<&str> = cols["required"]
         .as_array()
@@ -248,6 +290,12 @@ async fn schema_comes_from_the_open_file() {
     assert!(!required.contains(&"seq") && !required.contains(&"tags"));
     assert_eq!(cols["properties"]["tags"]["default"], "[]");
     assert_eq!(cols["properties"]["seq"]["type"], "integer");
+    assert!(
+        cols["properties"]["seq"]["description"]
+            .as_str()
+            .unwrap()
+            .starts_with("Row number of this data folder")
+    );
     assert_eq!(
         cols["properties"]["title"]["type"],
         json!(["string", "null"])
@@ -256,16 +304,14 @@ async fn schema_comes_from_the_open_file() {
         cols["properties"]["priority_level"]["enum"],
         json!(["urgent", "high", "medium", "low", "none", null])
     );
-    assert!(
-        cols["properties"]["inserted_at"].get("default").is_none(),
-        "지금 시각 식은 값이 아니다"
-    );
+    assert!(cols["properties"]["inserted_at"].get("default").is_none());
 
     let checks = find(&app, "knowledge_checks");
     assert_eq!(
         checks.columns["properties"]["stage"]["enum"],
         json!([1, 2, 3])
     );
+    assert_eq!(checks.natural_key, names(&["id"]), "주 키가 곧 자연 열쇠");
     let msgs = find(&app, "chat_messages");
     assert_eq!(msgs.primary_key, ["session_id", "seq"]);
     assert_eq!(
@@ -274,11 +320,17 @@ async fn schema_comes_from_the_open_file() {
     );
     let judgments = find(&app, "truth_judgments");
     assert_eq!(judgments.primary_key, ["id"]);
+    assert_eq!(
+        judgments.natural_key,
+        names(&["subject", "verdict", "decided_by", "at"])
+    );
+    assert_eq!(judgments.change_column, Some("at"));
     assert!(
-        judgments.columns["properties"]["id"]["description"]
-            .as_str()
+        judgments.columns["required"]
+            .as_array()
             .unwrap()
-            .starts_with("Row number key")
+            .contains(&json!("at")),
+        "기본값이 있어도 자연 열쇠 열은 꼭 준다"
     );
     let order = |n: &str| find(&app, n).import_order;
     assert!(
@@ -296,12 +348,14 @@ async fn schema_comes_from_the_open_file() {
         "market_cache",
         "market_runs",
         "plugin_registry_cache",
+        "trigger_cursors",
+        "instance",
     ] {
         assert!(excluded.contains(&n), "{n}");
         assert!(app.tables.iter().all(|x| x.table != n));
     }
     assert!(app.excluded.iter().all(|e| !e.reason.is_empty()));
-    assert_eq!(app.tables.len(), 33);
+    assert_eq!(app.tables.len(), 32);
     assert_eq!(mem.tables.len(), 14);
 
     let mitems = find(&mem, "items");
@@ -309,16 +363,17 @@ async fn schema_comes_from_the_open_file() {
         mitems.columns["properties"].get("thread_key").is_none(),
         "생성 열은 주고받지 않는다"
     );
-    assert_eq!(
-        find(&mem, "identities").primary_key,
-        ["source", "account_id"]
-    );
-    assert_eq!(find(&mem, "activities").primary_key, ["id"]);
+    let identities = find(&mem, "identities");
+    assert_eq!(identities.primary_key, ["id"]);
+    assert_eq!(identities.natural_key, names(&["source", "account_id"]));
+    let activities = find(&mem, "activities");
+    assert_eq!(activities.primary_key, ["seq"]);
+    assert_eq!(activities.natural_key, names(&["id"]));
     assert!(
-        find(&mem, "activities").columns["properties"]["seq"]["description"]
+        activities.columns["properties"]["seq"]["description"]
             .as_str()
             .unwrap()
-            .contains("0 or below")
+            .contains("negative")
     );
 
     let one = tting_os_transfer::get_schema(
@@ -334,7 +389,7 @@ async fn schema_comes_from_the_open_file() {
 }
 
 #[tokio::test]
-async fn export_pages_by_key_with_since() {
+async fn export_pages_by_primary_key_with_since() {
     let t = TestCtx::sqlite("").await;
     let app = t.ctx.app_sqlite().unwrap();
     sql(app, APP_ROWS).await;
@@ -359,24 +414,25 @@ async fn export_pages_by_key_with_since() {
         seen,
         [("S1", 1), ("S1", 2), ("S1", 3), ("S2", 1)].map(|(s, n)| (json!(s), json!(n)))
     );
-    let since = tting_os_transfer::export_rows(
-        app,
-        ExportArgs {
-            table: "chat_messages".into(),
-            after: None,
-            limit: None,
-            since: Some(1765000001100),
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(since.rows.len(), 3);
+    // 바뀐 시각 열이 없는 표는 since 와 상관없이 모두 준다
+    let all = export(app, "chat_messages", None, None, Some(i64::MAX)).await;
+    assert_eq!(all.rows.len(), 4);
+    let since = export(app, "truth_judgments", None, None, Some(1765000004150)).await;
+    assert_eq!(since.rows.len(), 1);
+    assert_eq!(since.rows[0]["verdict"], "confirmed");
     assert!(since.next_cursor.is_none());
+    // 줄 번호 주 키 표는 줄 번호 차례로, 줄 번호도 그대로 낸다
+    let items = dump(app, "items", 1).await;
+    let ids: Vec<(&Value, &Value)> = items.iter().map(|r| (&r["seq"], &r["id"])).collect();
+    assert_eq!(
+        ids,
+        [
+            (&json!(1), &json!("T1")),
+            (&json!(2), &json!("T2")),
+            (&json!(3), &json!("N1"))
+        ]
+    );
 
-    // 행 번호 주 키 · 빼는 표 · 남의 커서
-    let j = dump(app, "truth_judgments", 1).await;
-    assert_eq!(j.len(), 2);
-    assert_eq!(j[0]["verdict"], "candidate");
     let e = tting_os_transfer::export_rows(
         app,
         ExportArgs {
@@ -410,7 +466,7 @@ async fn insert_then_upsert_is_idempotent() {
     let app = t.ctx.app_sqlite().unwrap();
     let rows = vec![
         json!({"id": "T1", "kind": "task", "title": "One", "source": "app", "source_id": "T1", "workspace": "default", "status": "todo"}),
-        json!({"id": "T2", "kind": "task", "title": "Two", "source": "app", "source_id": "T2", "workspace": "default"}),
+        json!({"id": "T2", "seq": 77, "kind": "task", "title": "Two", "source": "app", "source_id": "T2", "workspace": "default"}),
     ];
     let a = put(app, "items", rows.clone(), Mode::Insert, false).await;
     assert_eq!((a.inserted, a.updated, a.skipped.len()), (2, 0, 0));
@@ -425,10 +481,11 @@ async fn insert_then_upsert_is_idempotent() {
     assert_eq!((up.inserted, up.updated, up.skipped.len()), (0, 2, 0));
     let again = put(app, "items", changed, Mode::Upsert, false).await;
     assert_eq!((again.inserted, again.updated), (0, 2));
-    let titles = dump(app, "items", 10).await;
-    assert_eq!(titles[0]["title"], "One!");
-    assert_eq!(titles[1]["title"], "Two");
-    assert_eq!(titles[1]["tags"], "[]", "기본값");
+    let stored = dump(app, "items", 10).await;
+    assert_eq!(stored[0]["title"], "One!");
+    assert_eq!(stored[1]["title"], "Two");
+    assert_eq!(stored[1]["seq"], 2, "줄 번호는 받지 않고 새로 매긴다");
+    assert_eq!(stored[1]["tags"], "[]", "기본값");
     // 바뀐 행만 색인 변경 기록을 남긴다: 넣은 2 + 고친 1
     let ob = outbox(app).await;
     assert_eq!(ob.len(), 3);
@@ -459,22 +516,23 @@ async fn a_bad_row_rolls_back_the_whole_batch() {
     )
     .await;
     assert_eq!((out.inserted, out.updated), (0, 0));
-    assert!(out.last_key.is_none() && out.skipped.is_empty());
+    assert!(out.last_key.is_none() && out.skipped.is_empty() && out.adjusted.is_empty());
     let err = |i: usize, c: &str| {
         out.errors
             .iter()
-            .find(|e| e.index == i && e.column.as_deref() == Some(c))
+            .find(|e| e.index == Some(i) && e.column.as_deref() == Some(c))
             .unwrap_or_else(|| panic!("{i} {c}: {:?}", out.errors))
-            .message
             .clone()
     };
-    assert!(err(1, "role").contains("not one of"));
-    assert!(err(1, "at").contains("UTC milliseconds"));
-    assert_eq!(err(3, "colour"), "unknown column");
+    assert_eq!(err(1, "role").code, Code::CheckFailed);
+    assert!(err(1, "role").message.contains("not one of"));
+    assert_eq!(err(1, "at").code, Code::InvalidValue);
+    assert!(err(1, "at").message.contains("UTC milliseconds"));
+    assert_eq!(err(3, "colour").code, Code::UnknownColumn);
     assert!(
         out.errors
             .iter()
-            .any(|e| e.index == 4 && e.column.is_none())
+            .any(|e| e.index == Some(4) && e.column.is_none() && e.code == Code::InvalidValue)
     );
     assert_eq!(
         count(app, "SELECT count(*) FROM chat_messages").await,
@@ -482,7 +540,7 @@ async fn a_bad_row_rolls_back_the_whole_batch() {
     );
     assert_eq!(count(app, "SELECT count(*) FROM outbox").await, 0);
 
-    // 형식은 맞고 가리키는 대화방이 없으면 외래 키로 막는다
+    // 꼴은 맞고 가리키는 대화방이 없으면 외래 키로 막는다
     let fk = put(
         app,
         "chat_messages",
@@ -495,11 +553,12 @@ async fn a_bad_row_rolls_back_the_whole_batch() {
     )
     .await;
     assert_eq!(fk.errors.len(), 1, "{:?}", fk.errors);
+    let e = &fk.errors[0];
     assert_eq!(
-        (fk.errors[0].index, fk.errors[0].column.as_deref()),
-        (1, Some("session_id"))
+        (e.index, e.column.as_deref(), e.code),
+        (Some(1), Some("session_id"), Code::MissingParent)
     );
-    assert!(fk.errors[0].message.contains("chat_sessions.id"));
+    assert!(e.message.contains("chat_sessions.id"));
     assert_eq!(
         count(app, "SELECT count(*) FROM chat_messages").await,
         before
@@ -539,14 +598,32 @@ async fn a_bad_row_rolls_back_the_whole_batch() {
     )
     .await;
     assert_eq!(dup.errors.len(), 1);
-    assert_eq!(dup.errors[0].column.as_deref(), Some("source"));
-    assert!(
-        dup.errors[0]
-            .message
-            .contains(r#"already used by {"id":"T2"}"#),
-        "{}",
-        dup.errors[0].message
+    let e = &dup.errors[0];
+    assert_eq!(
+        (e.code, e.column.as_deref()),
+        (Code::UniqueConflict, Some("source"))
     );
+    assert_eq!(e.key, Some(json!({"id": "T2"})));
+    assert!(
+        e.message.contains(r#"already used by {"id":"T2"}"#),
+        "{}",
+        e.message
+    );
+
+    // 부름 전체가 틀린 것은 줄 차례 없이 알린다
+    for (table, n, code) in [
+        ("nope", 1, Code::UnknownTable),
+        ("outbox", 1, Code::UnknownTable),
+        ("items", 501, Code::TooLarge),
+    ] {
+        let out = put(app, table, vec![json!({}); n], Mode::Insert, false).await;
+        assert_eq!(out.errors.len(), 1, "{table}");
+        assert_eq!(
+            (out.errors[0].index, out.errors[0].code),
+            (None, code),
+            "{table}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -568,7 +645,7 @@ async fn dry_run_checks_and_writes_nothing() {
     assert!(
         bad.errors
             .iter()
-            .any(|e| e.column.as_deref() == Some("kind") && e.message == "required")
+            .any(|e| e.column.as_deref() == Some("kind") && e.code == Code::MissingField)
     );
 }
 
@@ -602,17 +679,20 @@ async fn round_trip_into_a_new_file() {
         }
         assert!(seen > 10, "{seen}");
         for t in &tables {
+            // 줄 번호 표는 줄 번호만 다르다 (받는 쪽이 새로 매긴다)
+            let row_number =
+                (t.natural_key.as_ref() != Some(&t.primary_key)).then(|| t.primary_key[0].as_str());
             assert_eq!(
-                dump(from, &t.table, 500).await,
-                dump(to, &t.table, 500).await,
+                without_row_numbers(dump(from, &t.table, 500).await, row_number),
+                without_row_numbers(dump(to, &t.table, 500).await, row_number),
                 "{}.{}",
                 t.db,
                 t.table
             );
         }
     }
-    // 옮긴 Slack 맡기기는 다시 넘기지 않고, 원래 넘김 기록을 그대로 받았다
     let m = dst.ctx.memory_sqlite().unwrap();
+    // 옮긴 Slack 맡기기는 다시 넘기지 않고, 원래 넘김 기록을 그대로 받았다
     assert_eq!(
         count(
             m,
@@ -621,6 +701,11 @@ async fn round_trip_into_a_new_file() {
         .await,
         1
     );
+    // 옮긴 활동은 자동 트리거 피드(seq > 커서 ≥ 0) 밖에 놓인다
+    assert_eq!(
+        count(m, "SELECT count(*) FROM activities WHERE seq > 0").await,
+        0
+    );
 }
 
 #[tokio::test]
@@ -628,7 +713,6 @@ async fn writes_the_same_side_records_as_the_write_path() {
     let t = TestCtx::sqlite("").await;
     let app = t.ctx.app_sqlite().unwrap();
     sql(app, APP_ROWS).await;
-    sql(app, "DELETE FROM outbox").await;
     put(
         app,
         "chat_messages",
@@ -637,7 +721,14 @@ async fn writes_the_same_side_records_as_the_write_path() {
         false,
     )
     .await;
-    put(app, "runs", vec![json!({"id": "U2", "task_id": "T1", "state": "stopped", "started_at": 1, "updated_at": 2})], Mode::Insert, false).await;
+    put(
+        app,
+        "runs",
+        vec![json!({"id": "U2", "task_id": "T1", "state": "stopped", "started_at": 1, "updated_at": 2})],
+        Mode::Insert,
+        false,
+    )
+    .await;
     put(
         app,
         "item_decisions",
@@ -652,6 +743,15 @@ async fn writes_the_same_side_records_as_the_write_path() {
             ("chat_messages".to_string(), "S1/4".to_string(), Op::Upsert),
             ("runs".to_string(), "U2".to_string(), Op::Upsert),
         ]
+    );
+    assert_eq!(
+        count(
+            app,
+            "SELECT count(*) FROM item_activity WHERE item_id = 'T2'"
+        )
+        .await,
+        0,
+        "활동 기록을 따로 만들지 않는다"
     );
 
     let mem = t.ctx.memory_sqlite().unwrap();
@@ -721,70 +821,135 @@ async fn writes_the_same_side_records_as_the_write_path() {
 }
 
 #[tokio::test]
-async fn refuses_rows_the_app_would_run_or_send_again() {
+async fn adjusts_rows_the_app_would_run_or_send_again() {
     let t = TestCtx::sqlite("").await;
     let app = t.ctx.app_sqlite().unwrap();
     sql(app, APP_ROWS).await;
     let run = put(
         app,
         "runs",
-        vec![json!({"id": "U3", "task_id": "T1", "state": "working", "started_at": 1, "updated_at": 2})],
+        vec![
+            json!({"id": "U3", "task_id": "T1", "state": "working", "started_at": 1, "updated_at": 2}),
+            json!({"id": "U4", "task_id": "T1", "state": "waiting", "started_at": 1, "updated_at": 2}),
+            json!({"id": "U5", "task_id": "T1", "state": "failed", "started_at": 1, "updated_at": 2}),
+        ],
         Mode::Insert,
         false,
     )
     .await;
-    assert_eq!(run.errors.len(), 1);
-    assert_eq!(run.errors[0].column.as_deref(), Some("state"));
-    assert!(
-        run.errors[0].message.contains("\"stopped\""),
-        "{}",
-        run.errors[0].message
-    );
-    let out = put(
-        app,
-        "outputs",
-        vec![json!({"id": "O2", "target": "slack", "kind": "slack_dm", "payload": "{}", "state": "queued", "idempotency_key": "k2"})],
-        Mode::Insert,
-        false,
-    )
-    .await;
-    assert!(out.errors[0].message.contains("\"held\""));
+    assert_eq!(run.inserted, 3, "{:?}", run.errors);
     assert_eq!(
-        count(app, "SELECT count(*) FROM outputs WHERE state = 'queued'").await,
+        serde_json::to_value(&run.adjusted).unwrap(),
+        json!([
+            {"table": "runs", "key": {"id": "U3"}, "column": "state", "from": "working", "to": "stopped"},
+            {"table": "runs", "key": {"id": "U4"}, "column": "state", "from": "waiting", "to": "stopped"},
+        ])
+    );
+    assert_eq!(
+        count(
+            app,
+            "SELECT count(*) FROM runs WHERE state IN ('queued', 'planning', 'working', 'waiting')"
+        )
+        .await,
         0
     );
-}
 
-#[tokio::test]
-async fn append_only_tables_and_row_number_keys() {
-    let t = TestCtx::sqlite("").await;
-    let app = t.ctx.app_sqlite().unwrap();
-    sql(app, APP_ROWS).await;
-    // 키 없는 판정은 새 번호로 덧붙이고, 같은 판정은 다시 넣지 않는다
-    let j = json!({"subject": "cand:K9", "verdict": "confirmed", "decided_by": "human", "at": 1765000009999_i64});
-    let a = put(app, "truth_judgments", vec![j.clone()], Mode::Upsert, false).await;
-    assert_eq!(a.inserted, 1);
-    assert_eq!(a.last_key, Some(json!({"id": 3})));
-    let b = put(app, "truth_judgments", vec![j], Mode::Upsert, false).await;
-    assert_eq!((b.inserted, b.skipped.clone()), (0, vec![json!({"id": 3})]));
-    // 덧붙이기만 하는 표는 upsert 여도 있는 행을 고치지 않는다
-    let c = put(
+    let queued = json!({"id": "O2", "target": "slack", "kind": "slack_dm", "payload": "{}", "state": "queued", "idempotency_key": "k2"});
+    let dry = put(app, "outputs", vec![queued.clone()], Mode::Insert, true).await;
+    assert_eq!((dry.inserted, dry.adjusted.len()), (1, 1));
+    assert_eq!(
+        count(app, "SELECT count(*) FROM outputs WHERE id = 'O2'").await,
+        0
+    );
+    let out = put(app, "outputs", vec![queued], Mode::Insert, false).await;
+    assert_eq!(out.adjusted[0].to, json!("held"));
+    let resent = put(
         app,
-        "truth_judgments",
-        vec![json!({"id": 1, "subject": "cand:K1", "verdict": "rejected", "decided_by": "x"})],
+        "outputs",
+        vec![json!({"id": "O1", "target": "slack", "kind": "slack_dm", "payload": "{\"text\":\"hi\"}", "state": "sending", "idempotency_key": "k1"})],
         Mode::Upsert,
         false,
     )
     .await;
-    assert_eq!((c.updated, c.skipped.len()), (0, 1));
+    assert_eq!((resent.updated, resent.adjusted.len()), (1, 1));
     assert_eq!(
-        dump(app, "truth_judgments", 10).await[0]["verdict"],
-        "candidate"
+        count(
+            app,
+            "SELECT count(*) FROM outputs WHERE state IN ('queued', 'sending')"
+        )
+        .await,
+        0
     );
+    assert_eq!(
+        count(app, "SELECT count(*) FROM outputs WHERE state = 'held'").await,
+        2
+    );
+}
+
+#[tokio::test]
+async fn row_number_tables_match_by_natural_key() {
+    let t = TestCtx::sqlite("").await;
+    let app = t.ctx.app_sqlite().unwrap();
+    sql(app, APP_ROWS).await;
+    let j = json!({"subject": "cand:K9", "verdict": "confirmed", "decided_by": "human", "at": 1765000009999_i64});
+    let key = json!({"subject": "cand:K9", "verdict": "confirmed", "decided_by": "human", "at": 1765000009999_i64});
+    let a = put(app, "truth_judgments", vec![j.clone()], Mode::Upsert, false).await;
+    assert_eq!(a.inserted, 1);
+    assert_eq!(a.last_key, Some(key.clone()));
+    let b = put(app, "truth_judgments", vec![j], Mode::Upsert, false).await;
+    assert_eq!((b.inserted, b.skipped.clone()), (0, vec![key]));
+    // 준 줄 번호는 보지 않는다: 1 번 줄(cand:K1)이 아니라 자연 열쇠로 찾는다
+    let c = put(
+        app,
+        "truth_judgments",
+        vec![json!({"id": 1, "subject": "cand:K2", "verdict": "rejected", "decided_by": "x", "at": 5})],
+        Mode::Upsert,
+        false,
+    )
+    .await;
+    assert_eq!(c.inserted, 1);
+    let first = dump(app, "truth_judgments", 10).await;
+    assert_eq!(
+        (&first[0]["id"], &first[0]["subject"]),
+        (&json!(1), &json!("cand:K1"))
+    );
+    // 덧붙이기만 하는 표는 upsert 여도 있는 행을 고치지 않는다
+    let d = put(
+        app,
+        "truth_judgments",
+        vec![json!({"subject": "cand:K1", "verdict": "candidate", "decided_by": "agent", "at": 1765000004100_i64, "reason": "changed"})],
+        Mode::Upsert,
+        false,
+    )
+    .await;
+    assert_eq!((d.updated, d.skipped.len()), (0, 1));
+    assert!(dump(app, "truth_judgments", 10).await[0]["reason"].is_null());
+    let e = put(
+        app,
+        "truth_judgments",
+        vec![json!({"subject": "x", "verdict": "confirmed", "decided_by": "h"})],
+        Mode::Insert,
+        false,
+    )
+    .await;
+    assert_eq!(
+        (e.errors[0].column.as_deref(), e.errors[0].code),
+        (Some("at"), Code::MissingField)
+    );
+    // 덧붙이기만 하는 표가 아니면 upsert 가 고친다
+    let f = put(
+        app,
+        "item_activity",
+        vec![json!({"item_id": "T1", "action": "create", "actor": "app", "detail": "{\"via\":\"import\"}", "at": 1765000000000_i64})],
+        Mode::Upsert,
+        false,
+    )
+    .await;
+    assert_eq!((f.inserted, f.updated), (0, 1));
 
     let mem = t.ctx.memory_sqlite().unwrap();
     sql(mem, MEMORY_ROWS).await;
-    // 빈 행 번호는 지키고, 비었거나 다른 행이 쓰면 0 이하로 받는다 (자동 트리거 피드 밖)
+    // 새 줄 번호는 음수 칸에서 넣은 차례로 매긴다 (자동 트리거 피드 밖)
     put(
         mem,
         "activities",
@@ -808,9 +973,15 @@ async fn append_only_tables_and_row_number_keys() {
         })
         .await
         .unwrap();
+    let base = -(1_i64 << 52);
     assert_eq!(
         seqs,
-        [("A7".into(), 70), ("A8".into(), 0), ("A9".into(), -1)]
+        [
+            ("A7".into(), base),
+            ("A8".into(), base + 1),
+            ("A9".into(), base + 2)
+        ],
+        "넣은 차례대로, 피드(seq > 0) 밖"
     );
     let up = put(
         mem,
@@ -821,6 +992,28 @@ async fn append_only_tables_and_row_number_keys() {
     )
     .await;
     assert_eq!((up.updated, up.skipped.len()), (0, 1));
+    // 사람 계정은 (source, account_id) 로 찾는다
+    let who = put(
+        mem,
+        "identities",
+        vec![json!({"id": 99, "person_id": "M2", "source": "slack", "account_id": "U1", "origin": "roster", "handle": "kim"})],
+        Mode::Upsert,
+        false,
+    )
+    .await;
+    assert_eq!(
+        (who.updated, who.last_key.clone()),
+        (1, Some(json!({"source": "slack", "account_id": "U1"})))
+    );
+    let ids: Vec<(i64, Option<String>)> = mem
+        .read(|c| {
+            tting_os_db::all(c, "SELECT id, handle FROM identities", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(ids, [(1, Some("kim".to_string()))]);
 }
 
 #[tokio::test]
@@ -841,7 +1034,10 @@ async fn follows_the_relation_contract_and_scrubs_like_the_write_path() {
     .await;
     assert_eq!(bad.errors.len(), 2, "{:?}", bad.errors);
     assert!(bad.errors[0].message.contains("unknown relation"));
-    assert_eq!(bad.errors[1].column.as_deref(), Some("rel"));
+    assert_eq!(
+        (bad.errors[1].column.as_deref(), bad.errors[1].code),
+        (Some("rel"), Code::CheckFailed)
+    );
     put(
         mem,
         "items",
@@ -858,10 +1054,14 @@ async fn follows_the_relation_contract_and_scrubs_like_the_write_path() {
         false,
     )
     .await;
+    let e = &one.errors[0];
+    assert_eq!(e.code, Code::UniqueConflict);
+    assert_eq!(
+        e.key,
+        Some(json!({"src": "M1", "dst": "M2", "rel": "from"}))
+    );
     assert!(
-        one.errors[0]
-            .message
-            .contains("already has a `from` link to M2"),
+        e.message.contains("already has a `from` link to M2"),
         "{:?}",
         one.errors
     );
@@ -894,17 +1094,14 @@ async fn follows_the_relation_contract_and_scrubs_like_the_write_path() {
 #[tokio::test]
 async fn memory_rpc_moves_memory_rows_and_tells_the_screen() {
     let t = TestCtx::sqlite("").await;
-    let base = serve(rpc_route(Arc::new(tting_os_transfer::memory_rpc(
-        t.ctx.clone(),
-    ))))
-    .await;
+    let rpc = tting_os_transfer::memory_rpc(t.ctx.clone());
     let mut events = t.ctx.events.subscribe();
-    let c = AgentClient::new(&base, Duration::from_secs(10));
-    let s = c
-        .call(None, "memory.data_schema", json!({"table": "items"}))
+    let s = rpc
+        .call("memory.data_schema", json!({"table": "items"}))
         .await
         .unwrap();
-    assert_eq!(s["tables"][0]["primary_key"], json!(["id"]));
+    assert_eq!(s["tables"][0]["primary_key"], json!(["seq"]));
+    assert_eq!(s["tables"][0]["natural_key"], json!(["id"]));
     assert_eq!(
         s["schema"],
         DbFile::Memory
@@ -912,9 +1109,8 @@ async fn memory_rpc_moves_memory_rows_and_tells_the_screen() {
             .unwrap()
     );
     let rows = json!([{"id": "M1", "kind": "person", "source": "roster", "source_id": "kim"}]);
-    let dry = c
+    let dry = rpc
         .call(
-            None,
             "memory.import_rows",
             json!({"table": "items", "rows": rows, "mode": "insert", "dry_run": true}),
         )
@@ -925,9 +1121,8 @@ async fn memory_rpc_moves_memory_rows_and_tells_the_screen() {
         events.try_recv().is_err(),
         "dry run 은 화면에 알리지 않는다"
     );
-    let done = c
+    let done = rpc
         .call(
-            None,
             "memory.import_rows",
             json!({"table": "items", "rows": rows, "mode": "insert"}),
         )
@@ -935,26 +1130,49 @@ async fn memory_rpc_moves_memory_rows_and_tells_the_screen() {
         .unwrap();
     assert_eq!(
         done,
-        json!({"inserted": 1, "updated": 0, "skipped": [], "errors": [], "last_key": {"id": "M1"}})
+        json!({"inserted": 1, "updated": 0, "skipped": [], "adjusted": [], "errors": [], "last_key": {"id": "M1"}})
     );
     let ev = events.try_recv().unwrap();
     assert_eq!(
         (ev.kind.as_str(), &ev.data),
         ("changed", &json!({"scope": "memory", "count": 1}))
     );
-    let p = c
-        .call(None, "memory.export_rows", json!({"table": "items"}))
+    assert!(events.try_recv().is_err(), "부름 끝에 한 번");
+    let p = rpc
+        .call("memory.export_rows", json!({"table": "items"}))
         .await
         .unwrap();
     assert_eq!(p["rows"][0]["id"], "M1");
     assert!(p["next_cursor"].is_null());
-    let e = c
+    let e = rpc
         .call(
-            None,
             "memory.import_rows",
             json!({"table": "outbox", "rows": [], "mode": "insert"}),
         )
         .await
-        .unwrap_err();
-    assert!(e.to_string().contains("not transferred"));
+        .unwrap();
+    assert_eq!(e["errors"][0]["code"], "unknown_table");
+    assert!(e["errors"][0]["index"].is_null());
+}
+
+#[tokio::test]
+async fn instance_is_fixed_per_data_folder() {
+    let a = TestCtx::sqlite("").await;
+    let b = TestCtx::sqlite("").await;
+    let app = a.ctx.app_sqlite().unwrap();
+    let id = tting_os_transfer::instance(app).await.unwrap();
+    assert_eq!(id.len(), 32);
+    assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_eq!(tting_os_transfer::instance(app).await.unwrap(), id);
+    assert_ne!(
+        tting_os_transfer::instance(b.ctx.app_sqlite().unwrap())
+            .await
+            .unwrap(),
+        id
+    );
+    // 지워졌으면 한 번 다시 만들고 그 뒤로는 그대로 둔다
+    sql(app, "DELETE FROM instance").await;
+    let again = tting_os_transfer::instance(app).await.unwrap();
+    assert_ne!(again, id);
+    assert_eq!(tting_os_transfer::instance(app).await.unwrap(), again);
 }

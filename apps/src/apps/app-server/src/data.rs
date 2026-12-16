@@ -139,6 +139,7 @@ async fn get_schema(ctx: &Ctx, db: Option<&str>, table: Option<&str>) -> AppResu
         "format": tting_os_transfer::FORMAT,
         "format_version": tting_os_transfer::FORMAT_VERSION,
         "schema": names,
+        "instance": tting_os_transfer::instance(ctx.app_sqlite()?).await?,
         "tables": tables,
         "excluded": excluded,
     }))
@@ -186,11 +187,15 @@ fn import_summary(db: DbFile, table: &str, dry_run: bool, v: &Value) -> String {
     if errors > 0 {
         return format!("{place}: nothing written, {errors} errors (rolled back)");
     }
-    let counts = format!(
+    let adjusted = v["adjusted"].as_array().map_or(0, Vec::len);
+    let mut counts = format!(
         "{} inserted, {} updated, {skipped} skipped",
         n("inserted"),
         n("updated")
     );
+    if adjusted > 0 {
+        counts.push_str(&format!(", {adjusted} adjusted to start nothing"));
+    }
     if dry_run {
         format!("{place}: dry run, rolled back ({counts})")
     } else {
@@ -255,8 +260,25 @@ mod tests {
                 "memory": DbFile::Memory.migration_name(DbFile::Memory.schema_version()),
             })
         );
+        let instance = s["instance"].as_str().unwrap();
+        assert_eq!(instance.len(), 32);
+        assert_eq!(
+            call(&reg, "get_data_schema", json!({"db": "memory"}))
+                .await
+                .result["instance"],
+            instance,
+            "데이터 폴더마다 하나"
+        );
         let tables = s["tables"].as_array().unwrap();
-        assert_eq!(tables.len(), 33 + 14);
+        assert_eq!(tables.len(), 32 + 14);
+        let items = tables
+            .iter()
+            .find(|t| t["db"] == "app" && t["table"] == "items")
+            .unwrap();
+        assert_eq!(
+            (&items["primary_key"], &items["natural_key"]),
+            (&json!(["seq"]), &json!(["id"]))
+        );
         assert!(
             tables
                 .iter()
@@ -369,7 +391,13 @@ mod tests {
             json!({"db": "app", "table": "truth_judgments", "rows": rows, "mode": "insert"}),
         )
         .await;
-        assert_eq!(again.result["skipped"], json!([{"id": 1}, {"id": 2}]));
+        assert_eq!(
+            again.result["skipped"],
+            json!([
+                {"subject": "cand:K1", "verdict": "candidate", "decided_by": "agent", "at": 1765000004100_i64},
+                {"subject": "cand:K1", "verdict": "confirmed", "decided_by": "human", "at": 1765000004200_i64},
+            ])
+        );
         assert_eq!(tting_os_knowledge::meta::read_lines(&path).len(), 2);
         assert!(events.try_recv().is_err());
         // 사본 파일로 되살리는 길(`restore_judgments`)이 같은 줄을 읽는다
@@ -382,7 +410,8 @@ mod tests {
         .unwrap();
         assert_eq!(n, 2);
 
-        let bad = call(
+        // 보내던 출력은 보내지 않게 held 로 넣고 알린다
+        let held = call(
             &reg,
             "import_rows",
             json!({"db": "app", "table": "outputs", "mode": "insert",
@@ -390,9 +419,23 @@ mod tests {
         )
         .await;
         assert_eq!(
-            bad.summary,
-            "app.outputs: nothing written, 1 errors (rolled back)"
+            held.summary,
+            "app.outputs: 1 inserted, 0 updated, 0 skipped, 1 adjusted to start nothing"
         );
-        assert_eq!(bad.result["errors"][0]["column"], "state");
+        assert_eq!(
+            held.result["adjusted"],
+            json!([{"table": "outputs", "key": {"id": "O1"}, "column": "state", "from": "sending", "to": "held"}])
+        );
+        let bad = call(
+            &reg,
+            "import_rows",
+            json!({"db": "app", "table": "nope", "mode": "insert", "rows": [{}]}),
+        )
+        .await;
+        assert_eq!(
+            bad.summary,
+            "app.nope: nothing written, 1 errors (rolled back)"
+        );
+        assert_eq!(bad.result["errors"][0]["code"], "unknown_table");
     }
 }

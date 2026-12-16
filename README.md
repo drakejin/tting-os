@@ -31,12 +31,14 @@ Backups, restores, moves to another computer and imports from other tools go thr
 `http://127.0.0.1:7990/mcp/data` (chat and Run sessions do not get it). Both servers keep running during a transfer.
 
 - `get_data_schema` — every transferable table of `app.sqlite` and `memory.sqlite`, read from the open files: primary key,
-  import order, row count, change column, JSON Schema of the columns and foreign keys. Derived indexes, caches,
-  marketplace runs and OAuth registrations are listed as excluded, with the reason.
+  natural key, import order, row count, change column, JSON Schema of the columns and foreign keys, plus the data
+  folder's fixed `instance` id. Derived indexes, caches, marketplace runs, OAuth registrations and per-folder state are
+  listed as excluded, with the reason.
 - `export_rows` — one page of a table in primary key order (`after` cursor, `limit` up to 500, `since` for changed rows).
-- `import_rows` — up to 500 rows of one table in one transaction (`insert` or `upsert`, `dry_run`). Rows keep the SQLite
-  storage shape, so exported rows import as the same rows. The app's own side records are written (search index
-  changes, screen updates, `runtime/judgments.jsonl`) and nothing is started (no Run, output, watch check or trigger).
+- `import_rows` — up to 500 rows of one table in one transaction (`insert` or `upsert`, `dry_run`), matched by natural
+  key. Rows keep the SQLite storage shape; only row numbers (`INTEGER PRIMARY KEY`) are given anew. The app's own side
+  records are written (search index changes, screen updates, `runtime/judgments.jsonl`) and nothing is started: queued
+  outputs come in held and live Runs stopped, listed in `adjusted`.
 
 `claude mcp add --transport http tting-os-data http://127.0.0.1:7990/mcp/data` adds it to an agent; the tool
 descriptions are in `apps/skills/app-sessions/data-mcp-tools/SKILL.md`. Attachment contents (`data/files`), Note pages,

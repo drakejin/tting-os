@@ -1,4 +1,5 @@
-//! 내보내기: 키 차례 keyset 쪽. 복합 키는 행 값 비교(`(a, b) > (?, ?)`), 주 키가 없는 표는 `rowid`.
+//! 내보내기: 주 키 차례 keyset 쪽. 복합 키는 행 값 비교(`(a, b) > (?, ?)`), 주 키가 없는 표는 `rowid`.
+//! 줄 번호 열도 그대로 낸다 (넣을 때는 받지 않는다).
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -7,7 +8,7 @@ use tting_os_db::db_err;
 use tting_os_db::rusqlite::types::Value as Sql;
 use tting_os_db::rusqlite::{Connection, params_from_iter};
 
-use crate::schema::{Key, Table, quote};
+use crate::schema::{Table, quote};
 use crate::value::{key_sql, to_json};
 
 /// 한 쪽의 행 JSON 이 이만큼을 넘으면 거기서 끊고 다음 커서를 준다 (적어도 한 행).
@@ -27,7 +28,7 @@ pub fn export_rows(
     limit: usize,
     since: Option<i64>,
 ) -> AppResult<Page> {
-    let keys = t.key_columns();
+    let keys = t.keyset();
     let key_list = keys.iter().map(|k| quote(k)).collect::<Vec<_>>().join(", ");
     let cols = t
         .columns
@@ -35,7 +36,7 @@ pub fn export_rows(
         .map(|c| quote(&c.name))
         .collect::<Vec<_>>()
         .join(", ");
-    let rowid = t.key == Key::Rowid;
+    let rowid = t.primary_key.is_empty();
     let mut conds = Vec::new();
     let mut args: Vec<Sql> = Vec::new();
     if let Some(cursor) = after {

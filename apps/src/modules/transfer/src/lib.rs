@@ -1,7 +1,8 @@
 //! 범용 데이터 옮기기 (백업 · 되살리기 · 다른 컴퓨터로 옮기기 · 다른 앱에서 옮겨 오기).
 //!
 //! - 행은 SQLite 저장 꼴 그대로 주고받는다: 열 이름 그대로, 시각은 ms 정수, JSON 은 글, 참거짓은 0 · 1.
-//!   내보낸 행을 넣으면 같은 행이 된다.
+//!   내보낸 행을 넣으면 같은 행이 된다. 줄 번호(`INTEGER PRIMARY KEY`)만은 데이터 폴더마다 새로 매기고,
+//!   같은 행은 자연 열쇠로 찾는다.
 //! - 표 모양은 열린 SQLite 에서 그때그때 읽는다([`schema`]). 표마다의 규칙은 [`policy`] 한 곳에 둔다.
 //! - app 표는 앱 서버가, memory 표는 memory 서버가 자기 쓰기 연결로 넣는다. 앱 서버 MCP(`/mcp/data`)가
 //!   memory 표를 memory 서버 `memory.data_schema` · `memory.export_rows` · `memory.import_rows` 로 넘긴다.
@@ -17,12 +18,12 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tting_os_base::{AppError, AppResult};
-use tting_os_db::{DbFile, Store};
+use tting_os_db::{DbFile, Store, first};
 use tting_os_runtime::Ctx;
 use tting_os_server_kit::Rpc;
 
 pub use export::Page;
-pub use import::{IMPORT_MAX, Imported, Mode, RowError};
+pub use import::{Adjusted, Code, IMPORT_MAX, Imported, Mode, RowError};
 pub use schema::DbSchema;
 
 pub const FORMAT: &str = "tting-os-rows";
@@ -85,20 +86,39 @@ pub async fn export_rows(store: &Store, a: ExportArgs) -> AppResult<Page> {
 }
 
 /// 묶음 하나를 트랜잭션 하나로 넣는다. 다른 쓰기와 같은 쓰기 연결 · 잠금(`BEGIN IMMEDIATE`, busy 5초)을 쓴다.
+/// 없는 표 · 옮기지 않는 표 · 너무 큰 묶음은 오류(`unknown_table` · `too_large`)로 답하고 아무것도 쓰지 않는다.
 pub async fn import_rows(store: &Store, a: ImportArgs) -> AppResult<Imported> {
     let db = store.file();
     if a.rows.len() > IMPORT_MAX {
-        return Err(AppError::invalid(format!(
-            "at most {IMPORT_MAX} rows per call (got {})",
-            a.rows.len()
-        )));
+        return Ok(Imported::refused(
+            Code::TooLarge,
+            format!("at most {IMPORT_MAX} rows per call (got {})", a.rows.len()),
+        ));
     }
     store
-        .write(move |tx| {
-            let t = schema::table(tx, db, &a.table)?;
-            import::import_rows(tx, &t, &a.rows, a.mode, a.dry_run)
+        .write(move |tx| match schema::transferable(tx, db, &a.table)? {
+            Ok(t) => import::import_rows(tx, &t, &a.rows, a.mode, a.dry_run),
+            Err(why) => Ok(Imported::refused(Code::UnknownTable, why)),
         })
         .await
+}
+
+/// 이 데이터 폴더의 고정 id (app.sqlite `instance`). 마이그레이션이 처음 한 번 만들고, 없으면 여기서 만든다.
+pub async fn instance(app: &Store) -> AppResult<String> {
+    const READ: &str = "SELECT id FROM instance ORDER BY created_at, id LIMIT 1";
+    if let Some(id) = app.read(|c| first(c, READ, [], |r| r.get(0))).await? {
+        return Ok(id);
+    }
+    app.write(|tx| {
+        tx.execute(
+            "INSERT INTO instance (id) SELECT lower(hex(randomblob(16))) WHERE NOT EXISTS (SELECT 1 FROM instance)",
+            [],
+        )
+        .map_err(tting_os_db::db_err)?;
+        first(tx, READ, [], |r| r.get(0))?
+            .ok_or_else(|| AppError::internal("instance id was not written"))
+    })
+    .await
 }
 
 /// 넣은 뒤 화면이 다시 읽을 범위.
