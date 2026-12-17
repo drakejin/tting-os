@@ -1,0 +1,66 @@
+// CodeLLDB(vadimcn.vscode-lldb) 로 디버깅한다. 데이터 · 포트는 apps/scripts/dev.sh 의 기본값과 같다.
+// 서버는 데스크톱이 띄운 것에 붙는다(Attach). 20초 넘게 멈춰 두면 데스크톱 워치독이 서버를 다시 띄운다.
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Desktop (LLDB)",
+      "type": "lldb",
+      "request": "launch",
+      "program": "${workspaceFolder}/apps/target/debug/tting-os-desktop",
+      "cwd": "${workspaceFolder}/apps",
+      "env": {
+        "TTING_HOME": "${env:HOME}/.tting-dev",
+        "TTING_OS_APP_PORT": "7992",
+        "TTING_OS_MEMORY_PORT": "7993",
+        "RUST_BACKTRACE": "1"
+      },
+      // 멈추면 SIGTERM 으로 끝내 데스크톱이 서버를 함께 내린다
+      "gracefulShutdown": "SIGTERM",
+      "preLaunchTask": "dev: debug prepare",
+      "sourceLanguages": ["rust"]
+    },
+    {
+      "name": "Attach app-server",
+      "type": "lldb",
+      "request": "attach",
+      "targetCreateCommands": ["target create \"${workspaceFolder}/apps/target/debug/tting-os-app-server\""],
+      "processCreateCommands": ["command source \"${workspaceFolder}/apps/.cache/dev/attach-app-server.lldb\""],
+      "preLaunchTask": "dev: attach app-server",
+      "sourceLanguages": ["rust"]
+    },
+    {
+      "name": "Attach memory-server",
+      "type": "lldb",
+      "request": "attach",
+      "targetCreateCommands": ["target create \"${workspaceFolder}/apps/target/debug/tting-os-memory-server\""],
+      "processCreateCommands": ["command source \"${workspaceFolder}/apps/.cache/dev/attach-memory-server.lldb\""],
+      "preLaunchTask": "dev: attach memory-server",
+      "sourceLanguages": ["rust"]
+    },
+    {
+      "name": "CLI (tting-os)",
+      "type": "lldb",
+      "request": "launch",
+      "program": "${workspaceFolder}/apps/target/debug/tting-os",
+      "args": "${input:cliArgs}",
+      "cwd": "${workspaceFolder}/apps",
+      "env": {
+        "TTING_HOME": "${env:HOME}/.tting-dev",
+        "TTING_OS_APP_PORT": "7992",
+        "TTING_OS_MEMORY_PORT": "7993",
+        "RUST_BACKTRACE": "1"
+      },
+      "preLaunchTask": "dev: build",
+      "sourceLanguages": ["rust"]
+    }
+  ],
+  "inputs": [
+    {
+      "id": "cliArgs",
+      "type": "promptString",
+      "description": "tting-os 인자 (예: health · paths · doctor · call settings.get '{}')",
+      "default": "health"
+    }
+  ]
+}

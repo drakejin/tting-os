@@ -31,6 +31,8 @@ desktop.ini
 .idea/
 .vscode/*
 !.vscode/extensions.json
+!.vscode/launch.json
+!.vscode/tasks.json
 
 # Tauri 생성물
 apps/src/apps/desktop/src-tauri/gen/

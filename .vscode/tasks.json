@@ -1,0 +1,107 @@
+// apps/scripts/dev.sh 를 부른다. 개발판 데이터 · 포트 · 식별자는 그 스크립트가 정한다.
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "dev: build",
+      "detail": "디버그 빌드 (데스크톱 · 서버 · CLI)",
+      "type": "shell",
+      "command": "bash apps/scripts/dev.sh build",
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": { "base": "$rustc", "fileLocation": ["autoDetect", "${workspaceFolder}/apps"] }
+    },
+    {
+      "label": "dev: run",
+      "detail": "서버 빌드 → tauri dev (화면 핫 리로드)",
+      "type": "shell",
+      "command": "bash apps/scripts/dev.sh run",
+      "problemMatcher": { "base": "$rustc", "fileLocation": ["autoDetect", "${workspaceFolder}/apps"] }
+    },
+    {
+      "label": "dev: servers",
+      "detail": "서버만 다시 빌드 → 워치독이 새 바이너리로 띄움",
+      "type": "shell",
+      "command": "bash apps/scripts/dev.sh servers",
+      "problemMatcher": { "base": "$rustc", "fileLocation": ["autoDetect", "${workspaceFolder}/apps"] }
+    },
+    {
+      "label": "dev: logs",
+      "detail": "데스크톱 · 서버 · vite 로그 따라 보기",
+      "type": "shell",
+      "command": "bash apps/scripts/dev.sh logs",
+      "problemMatcher": []
+    },
+    {
+      "label": "dev: test",
+      "detail": "cargo test (크레이트 · all)",
+      "type": "shell",
+      "command": "bash apps/scripts/dev.sh test ${input:testCrate}",
+      "group": "test",
+      "problemMatcher": { "base": "$rustc", "fileLocation": ["autoDetect", "${workspaceFolder}/apps"] }
+    },
+    {
+      "label": "dev: check",
+      "detail": "CI 검사 (i18n · settings · cfg · typecheck · clippy)",
+      "type": "shell",
+      "command": "bash apps/scripts/dev.sh check",
+      "problemMatcher": { "base": "$rustc", "fileLocation": ["autoDetect", "${workspaceFolder}/apps"] }
+    },
+    {
+      "label": "dev: ui",
+      "detail": "브라우저에서 화면만 (fixture)",
+      "type": "shell",
+      "command": "bash apps/scripts/dev.sh ui",
+      "problemMatcher": []
+    },
+    {
+      "label": "dev: setup",
+      "detail": "처음 한 번: 도구 확인 · pnpm install · lindera 사전",
+      "type": "shell",
+      "command": "bash apps/scripts/dev.sh setup",
+      "problemMatcher": []
+    },
+    // 아래는 launch.json 이 쓴다
+    {
+      "label": "dev: vite",
+      "type": "shell",
+      "command": "bash apps/scripts/dev.sh vite",
+      "hide": true,
+      "isBackground": true,
+      "presentation": { "reveal": "silent" },
+      "problemMatcher": {
+        "owner": "vite",
+        "pattern": { "regexp": "^\\b\\B$" },
+        "background": { "activeBegin": true, "beginsPattern": "^\\b\\B$", "endsPattern": "ready in|already running" }
+      }
+    },
+    {
+      "label": "dev: debug prepare",
+      "hide": true,
+      "dependsOn": ["dev: build", "dev: vite"],
+      "dependsOrder": "sequence",
+      "problemMatcher": []
+    },
+    {
+      "label": "dev: attach app-server",
+      "type": "shell",
+      "command": "bash apps/scripts/dev.sh attach-file app",
+      "hide": true,
+      "problemMatcher": []
+    },
+    {
+      "label": "dev: attach memory-server",
+      "type": "shell",
+      "command": "bash apps/scripts/dev.sh attach-file memory",
+      "hide": true,
+      "problemMatcher": []
+    }
+  ],
+  "inputs": [
+    {
+      "id": "testCrate",
+      "type": "promptString",
+      "description": "크레이트 (예: config · cli). all 이면 전체",
+      "default": "all"
+    }
+  ]
+}
