@@ -10,7 +10,7 @@
       "program": "${workspaceFolder}/apps/target/debug/tting-os-desktop",
       "cwd": "${workspaceFolder}/apps",
       "env": {
-        "TTING_HOME": "${env:HOME}/.tting-dev",
+        "TTING_HOME": "${env:HOME}/.tting",
         "TTING_OS_APP_PORT": "7992",
         "TTING_OS_MEMORY_PORT": "7993",
         "RUST_BACKTRACE": "1"
@@ -46,7 +46,7 @@
       "args": "${input:cliArgs}",
       "cwd": "${workspaceFolder}/apps",
       "env": {
-        "TTING_HOME": "${env:HOME}/.tting-dev",
+        "TTING_HOME": "${env:HOME}/.tting",
         "TTING_OS_APP_PORT": "7992",
         "TTING_OS_MEMORY_PORT": "7993",
         "RUST_BACKTRACE": "1"

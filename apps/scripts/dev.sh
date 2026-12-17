@@ -4,7 +4,7 @@
 #   bash apps/scripts/dev.sh run          # 서버를 빌드하고 tauri dev 로 띄운다
 #   bash apps/scripts/dev.sh test config  # cargo test -p tting-os-config
 #   bash apps/scripts/dev.sh help         # 명령 목록
-# 개발판은 설치판과 나란히 돈다 — 데이터 TTING_HOME(기본 ~/.tting-dev) · 포트 7992/7993 · 식별자 ai.tting.os.dev.
+# 개발판도 설치판과 같은 데이터 TTING_HOME(기본 ~/.tting)을 쓴다 — 포트 7992/7993 · 식별자 ai.tting.os.dev 는 따로다.
 # 바꾸려면 TTING_HOME · TTING_OS_APP_PORT · TTING_OS_MEMORY_PORT 를 주고 부른다. 로그 수준은 TTING_OS_LOG(예: debug).
 # VS Code 의 .vscode/tasks.json · launch.json 도 이 스크립트를 부른다 (디버깅은 CodeLLDB). macOS 기준(lldb · lsof)이다.
 set -euo pipefail
@@ -12,7 +12,7 @@ self="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"
 root="$(cd "$(dirname "$self")/.." && pwd -P)"
 desktop="$root/src/apps/desktop"
 bin="${CARGO_TARGET_DIR:-$root/target}/debug"
-dev_home="${TTING_HOME:-$HOME/.tting-dev}"
+dev_home="${TTING_HOME:-$HOME/.tting}"
 app_port="${TTING_OS_APP_PORT:-7992}"
 mem_port="${TTING_OS_MEMORY_PORT:-7993}"
 dev_id="ai.tting.os.dev"
@@ -70,7 +70,6 @@ debug_hint() {
 }
 
 use_dev_env() {
-  [ "$dev_home" != "$HOME/.tting" ] || echo "warning: TTING_HOME is the installed app's data folder ($dev_home)" >&2
   export TTING_HOME="$dev_home" TTING_OS_APP_PORT="$app_port" TTING_OS_MEMORY_PORT="$mem_port"
   export RUST_BACKTRACE="${RUST_BACKTRACE:-1}"
   mkdir -p "$dev_home/logs"
